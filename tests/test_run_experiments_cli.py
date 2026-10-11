@@ -28,14 +28,16 @@ def test_e1_writes_metrics_and_figure(tmp_path):
         "--scenarios", "S1,S2",
         "--n-bots-grid", "10,100",
         "--positions", "3",
+        "--dt-label", "30",
         "--metrics-dir", str(tmp_path / "metrics"),
         "--figures-dir", str(tmp_path / "figures"),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E1.csv")
-    assert {"scenario", "n_bots", "detector", "recall", "n_star"} <= set(table.columns)
+    assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
     assert len(table) == 2 * 2 * 4
+    assert table["dt_label"].unique().tolist() == [30]
     assert (tmp_path / "figures" / "E1.pdf").exists()
 
 

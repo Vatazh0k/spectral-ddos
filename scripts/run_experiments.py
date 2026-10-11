@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from functools import partial
 from pathlib import Path
 
 import matplotlib
@@ -65,11 +66,35 @@ def plot_e1(table: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
-def plot_bars(table: pd.DataFrame, column: str, path: Path, title: str) -> None:
+def plot_bars(table: pd.DataFrame, path: Path, *, column: str, title: str) -> None:
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.bar(table["detector"], table[column])
     ax.set_ylabel(column)
     ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def plot_e3(table: pd.DataFrame, path: Path) -> None:
+    """Абляції: recall залежно від кількості джерел, окрема лінія на кожну абляцію.
+
+    Усереднювати recall по всіх сценаріях і всіх N в одну смужку немає сенсу: це змішує
+    умови, у яких метод свідомо поводиться по-різному. Для абляцій ваг показуємо основний
+    детектор D1, а для leave-one-out — усі його урізані варіанти.
+    """
+    shown = table[(table["detector"] == "D1") | (table["ablation"] == "leave-one-out")]
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for (ablation, detector), part in shown.groupby(["ablation", "detector"]):
+        curve = part.groupby("n_bots", as_index=False)["recall"].mean()
+        label = detector if ablation == "leave-one-out" else ablation
+        ax.plot(curve["n_bots"], curve["recall"], marker="o", label=label)
+    ax.set_xscale("log")
+    ax.set_xlabel("кількість джерел N")
+    ax.set_ylabel("recall (середній по сценаріях)")
+    ax.set_ylim(-0.05, 1.05)
+    ax.set_title("E3: абляції")
+    ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -99,6 +124,12 @@ def main() -> None:
     ap.add_argument("--positions", type=int, default=20)
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--fpr-target", type=float, default=0.01)
+    ap.add_argument(
+        "--dt-label",
+        default="",
+        help="позначка довжини вікна у вихідних таблицях (10, 30, 60): абляція за Δt "
+        "робиться окремими прогонами над ребрами відповідної довжини",
+    )
     ap.add_argument("--metrics-dir", default="results/metrics")
     ap.add_argument("--figures-dir", default="results/figures")
     args = ap.parse_args()
@@ -127,8 +158,7 @@ def main() -> None:
             weight=args.weight,
             fpr_target=args.fpr_target,
         )
-        table.to_csv(csv_path, index=False)
-        plot_e1(table, pdf_path)
+        draw = plot_e1
 
     elif args.experiment == "E2":
         if not args.features or not args.normal_features:
@@ -140,8 +170,7 @@ def main() -> None:
             det, thr = calibrate(normal, spec, args.fpr_target)
             rows.append(evaluate_on(attacked, spec, det, thr))
         table = pd.DataFrame(rows)
-        table.to_csv(csv_path, index=False)
-        plot_bars(table, "f1", pdf_path, "E2: реальні атаки CIC-IDS2017")
+        draw = partial(plot_bars, column="f1", title="E2: реальні атаки CIC-IDS2017")
 
     elif args.experiment == "E3":
         victim = ip_to_int(args.victim)
@@ -173,15 +202,15 @@ def main() -> None:
         loo["ablation"] = "leave-one-out"
         parts.append(loo)
         table = pd.concat(parts, ignore_index=True)
-        table.to_csv(csv_path, index=False)
-        summary = table.groupby("detector", as_index=False)["recall"].mean()
-        plot_bars(summary, "recall", pdf_path, "E3: абляції (середній recall)")
+        draw = plot_e3
 
     else:  # E4
         table = cost_table(edges, weight=args.weight)
-        table.to_csv(csv_path, index=False)
-        plot_e4(table, pdf_path)
+        draw = plot_e4
 
+    table["dt_label"] = args.dt_label
+    table.to_csv(csv_path, index=False)
+    draw(table, pdf_path)
     print(f"готово: {csv_path}, {pdf_path}")
 
 
