@@ -3,7 +3,9 @@ import inspect
 import socket
 
 import dpkt
+import pytest
 
+from specad import io_pcap
 from specad.io_pcap import iter_packets
 from specad.ipaddr import ip_to_int
 
@@ -67,6 +69,27 @@ def test_is_a_generator_not_a_list(tmp_path):
     gen = iter_packets(p)
     assert inspect.isgenerator(gen)
     assert next(gen)[1] == ip_to_int("10.0.0.1")
+
+
+def test_corruption_far_from_the_end_is_not_hidden(tmp_path, monkeypatch):
+    # рішення приймається за позицією у файлі: NeedData далеко від кінця — це
+    # пошкодження, і проковтнути його означало б тихо втратити решту пакетів.
+    # Читач підміняється, бо зібрати справді пошкоджений pcapng у тесті надто крихко.
+    p = tmp_path / "big.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    with open(p, "ab") as fh:
+        fh.write(b"\x00" * (io_pcap.MAX_RECORD_BYTES + 1024))
+
+    class FailingReader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise dpkt.NeedData("перерваний блок")
+
+    monkeypatch.setattr(io_pcap, "_reader", lambda fh: FailingReader())
+    with pytest.raises(dpkt.NeedData):
+        list(iter_packets(p))
 
 
 def test_truncated_tail_is_treated_as_end_of_file(tmp_path, capsys):

@@ -83,6 +83,22 @@ def test_invalid_arguments_are_rejected_by_argparse(tmp_path):
     assert not out.exists()
 
 
+def test_cli_warns_when_many_packets_are_out_of_time_order(tmp_path):
+    # частка запізнілих пакетів — єдиний симптом зсуву часу, замалого для межі розриву
+    pcap = tmp_path / "skewed.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1015.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1002.0, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--dt", "10", "--out-dir", str(out))
+    assert proc.returncode == 0, proc.stderr
+    assert "не в порядку часу" in proc.stderr
+
+
 def test_failed_run_leaves_neither_partial_nor_temporary_files(tmp_path):
     # розрив у часі понад межу: прогін має впасти, не лишивши по собі нічого
     pcap = tmp_path / "broken.pcap"
