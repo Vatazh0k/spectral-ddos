@@ -1,0 +1,3425 @@
+# План реалізації: спектральне виявлення DDoS/DoS
+
+> **Для агентів-виконавців:** ОБОВ'ЯЗКОВИЙ ПІД-SKILL: використовуйте superpowers:subagent-driven-development (рекомендовано) або superpowers:executing-plans для виконання плану задача за задачею. Кроки позначені чекбоксами (`- [ ]`).
+
+**Мета:** побудувати конвеєр, який із PCAP робить віконні графи трафіку, обчислює спектральні ознаки, виявляє DDoS/DoS без учителя і дає метрики для порівняння зі неспектральними базовими методами.
+
+**Архітектура:** три етапи з кешуванням у parquet: (1) PCAP → агрегати ребер і підсумки вікон; (2) агрегати (+ синтетична інжекція) → таблиця ознак вікон; (3) ознаки → детектори, метрики, рисунки. Бібліотека `src/specad/` містить чисті функції без побічних ефектів; скрипти в `scripts/` — тонкі CLI над нею.
+
+**Стек:** Python 3.12+, numpy, scipy (sparse + eigsh), pandas, pyarrow, scikit-learn, matplotlib, dpkt, pytest.
+
+**Специфікація:** `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md`
+
+## Глобальні обмеження
+
+- Python ≥ 3.12. Якщо на 3.14 не стають wheels — `brew install python@3.12` і venv на ньому.
+- Усі обчислення детерміновані: кожен випадковий вибір отримує явний `seed` (за замовчуванням 0).
+- Цільовий FPR для вибору порога: **0.01**. Поріг завжди вибирається на валідаційній частині нормальних вікон, ніколи на тестовій.
+- Розбиття нормального дня за часом: перші 60 % вікон — навчання, наступні 20 % — валідація (поріг), останні 20 % — тест.
+- Δt за замовчуванням 30 с; абляції 10 і 60 с.
+- Лише IPv4; не-IP пакети відкидаються; порти не враховуються.
+- IP-адреси зберігаються як `uint32`; рядкове подання лише на межі з людиною (CLI, рисунки).
+- Ребро неорієнтоване, кінці в канонічному порядку `ip_a < ip_b`.
+- Мова коду й коментарів: англійські ідентифікатори, українські докстрінги й коментарі.
+- Кожна задача закінчується комітом. Повідомлення коміту — українською, з рядком `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`.
+
+## Контракти даних (єдині для всіх етапів)
+
+`data/edges/<day>_w<dt>.parquet` — одне ребро на рядок:
+
+| поле | тип |
+|---|---|
+| `window_id` | int32 |
+| `win_start_ts` | float64 (unix) |
+| `ip_a`, `ip_b` | uint32, `ip_a < ip_b` |
+| `packets` | int32 |
+| `bytes` | int64 |
+
+`data/windows/<day>_w<dt>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, `packets` int64, `bytes` int64, `n_nodes` int32, `n_edges` int32, `entropy_src` float64, `entropy_dst` float64, `late_packets` int32.
+
+`results/features/<run_id>.parquet` — один рядок на вікно: `window_id`, `win_start_ts`, ознаки `lambda1_bin`, `lambda1_w`, `gap_bin`, `ipr_v1`, `lambda2_lsym` (float64), контекст `n_nodes`, `n_edges`, `packets`, `bytes`, `entropy_src`, `entropy_dst`, локалізація `victim_top1` uint32 і `victim_top3` list<uint32>, розмітка `label` int8, метадані прогону `scenario` str, `n_bots` int32, `volume_ratio` float64, `weight` str.
+
+## Структура файлів
+
+| Файл | Відповідальність |
+|---|---|
+| `src/specad/spectral.py` | чиста лінійна алгебра: λ₁, λ₂, проміжок, v₁, IPR, λ₂(L_sym), найбільша компонента |
+| `src/specad/graph.py` | агрегати ребер → розріджена симетрична матриця суміжності + індекс вершин |
+| `src/specad/features.py` | збірка вектора ознак одного вікна + локалізація жертви |
+| `src/specad/ipaddr.py` | перетворення IPv4 ↔ uint32 |
+| `src/specad/windowing.py` | потік пакетів → агрегати ребер і підсумки вікон (з ентропіями) |
+| `src/specad/io_pcap.py` | потокове читання PCAP/PCAPNG |
+| `src/specad/injection.py` | синтетичні сценарії S1–S4 на рівні агрегатів ребер |
+| `src/specad/labels.py` | інтервали атак CIC-IDS2017, розмітка вікон, перевірка зсуву часу |
+| `src/specad/detectors.py` | D1 (робастний z + EWMA), D2 (Isolation Forest), вибір порога |
+| `src/specad/evaluate.py` | метрики вікон, затримка виявлення, точність локалізації |
+| `src/specad/pipeline.py` | етап 2 як функція: агрегати + інжекція + розмітка → таблиця ознак |
+| `scripts/extract_edges.py` | CLI етапу 1 |
+| `scripts/compute_features.py` | CLI етапу 2 |
+| `scripts/run_experiments.py` | CLI етапу 3: E1–E4, метрики, рисунки |
+
+## Відхилення від специфікації (свідомі)
+
+1. Додано модулі `features.py`, `pipeline.py`, `ipaddr.py`, яких не було в переліку специфікації: `spectral.py` залишається чистою лінійною алгеброю, а збірка ознак і етап 2 як функція потрібні і скриптам, і експериментам (DRY).
+2. Ознака `lambda1_log` зі специфікації називається `lambda1_w`, а схема ваг пишеться в колонку `weight` — інакше в абляціях `bin`/`log`/`raw` назва суперечила б вмісту.
+3. λ₂(L_sym) для великих компонент рахується як `2 − λ_max(2I − L)` через `eigsh(which="LA")` замість shift-invert: той самий результат, але без розкладу розрідженої матриці.
+4. До підсумків вікна додано `late_packets` — кількість пакетів, що прийшли з часом раніше поточного вікна (PCAP не строго монотонний). Це потрібно, щоб такі пакети не зникали тихо.
+
+---
+
+### Задача 1: Каркас проєкту та спектральні ознаки
+
+**Файли:**
+- Створити: `pyproject.toml`
+- Створити: `src/specad/__init__.py`
+- Створити: `src/specad/spectral.py`
+- Тест: `tests/test_spectral.py`
+
+**Інтерфейси:**
+- Споживає: нічого.
+- Віддає: `top_eigenvalues(A, k=2) -> np.ndarray`, `principal_eigenpair(A) -> tuple[float, np.ndarray]`, `ipr(v) -> float`, `largest_component(A) -> tuple[csr_matrix, np.ndarray]`, `lambda2_normalized_laplacian(A) -> float`.
+
+- [ ] **Крок 1: Створити `pyproject.toml`**
+
+```toml
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "specad"
+version = "0.1.0"
+description = "Виявлення DDoS/DoS-аномалій спектральними методами теорії графів"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.1",
+    "scipy>=1.14",
+    "pandas>=2.2",
+    "pyarrow>=17",
+    "scikit-learn>=1.5",
+    "matplotlib>=3.9",
+    "dpkt>=1.9.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+```
+
+- [ ] **Крок 2: Створити venv і встановити залежності**
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -q -U pip && .venv/bin/pip install -q -e ".[dev]"
+```
+
+Очікується: встановлення без помилок. Якщо якийсь пакет не має wheel для цієї версії Python — `brew install python@3.12`, видалити `.venv`, повторити з `/opt/homebrew/bin/python3.12 -m venv .venv`.
+
+- [ ] **Крок 3: Написати тест, що падає**
+
+`tests/test_spectral.py`:
+
+```python
+"""Спектральні ознаки перевіряються на графах із відомим спектром."""
+import numpy as np
+import scipy.sparse as sp
+
+from specad import spectral
+
+
+def star(n_leaves: int) -> sp.csr_matrix:
+    """K(1, n): вершина 0 — центр, вершини 1..n — листя."""
+    rows = np.zeros(n_leaves, dtype=np.int64)
+    cols = np.arange(1, n_leaves + 1, dtype=np.int64)
+    data = np.ones(n_leaves)
+    A = sp.coo_matrix((data, (rows, cols)), shape=(n_leaves + 1, n_leaves + 1))
+    return (A + A.T).tocsr()
+
+
+def complete(n: int) -> sp.csr_matrix:
+    A = sp.csr_matrix(np.ones((n, n)) - np.eye(n))
+    return A
+
+
+def path(n: int) -> sp.csr_matrix:
+    rows = np.arange(n - 1, dtype=np.int64)
+    A = sp.coo_matrix((np.ones(n - 1), (rows, rows + 1)), shape=(n, n))
+    return (A + A.T).tocsr()
+
+
+def test_star_lambda1_is_sqrt_n():
+    for n in (3, 10, 400):
+        lam1, _ = spectral.principal_eigenpair(star(n))
+        assert np.isclose(lam1, np.sqrt(n), rtol=1e-6)
+
+
+def test_star_gap_equals_lambda1_because_lambda2_is_zero():
+    vals = spectral.top_eigenvalues(star(10), k=2)
+    assert np.isclose(vals[0], np.sqrt(10), rtol=1e-6)
+    assert np.isclose(vals[1], 0.0, atol=1e-8)
+
+
+def test_star_ipr_approaches_quarter():
+    for n in (10, 100, 1000):
+        _, v1 = spectral.principal_eigenpair(star(n))
+        assert np.isclose(spectral.ipr(v1), 0.25 + 1.0 / (4 * n), rtol=1e-5)
+
+
+def test_star_lambda2_of_normalized_laplacian_is_one():
+    assert np.isclose(spectral.lambda2_normalized_laplacian(star(25)), 1.0, rtol=1e-6)
+
+
+def test_complete_graph_spectrum():
+    n = 12
+    vals = spectral.top_eigenvalues(complete(n), k=2)
+    assert np.isclose(vals[0], n - 1, rtol=1e-6)
+    assert np.isclose(vals[1], -1.0, rtol=1e-6)
+    assert np.isclose(spectral.lambda2_normalized_laplacian(complete(n)), n / (n - 1), rtol=1e-6)
+
+
+def test_path_of_four_vertices():
+    lam1, v1 = spectral.principal_eigenpair(path(4))
+    assert np.isclose(lam1, (1 + np.sqrt(5)) / 2, rtol=1e-6)
+    assert np.isclose(spectral.lambda2_normalized_laplacian(path(4)), 1 - 1 / np.sqrt(2), rtol=1e-6)
+
+
+def test_largest_component_picks_the_star_not_the_triangle():
+    A = sp.block_diag([star(10), complete(3)]).tocsr()
+    B, idx = spectral.largest_component(A)
+    assert B.shape[0] == 11
+    assert idx.tolist() == list(range(11))
+    assert np.isclose(spectral.lambda2_normalized_laplacian(A), 1.0, rtol=1e-6)
+
+
+def test_degenerate_graphs_give_zeros_instead_of_raising():
+    empty = sp.csr_matrix((0, 0))
+    single = sp.csr_matrix((1, 1))
+    assert spectral.top_eigenvalues(empty, k=2).tolist() == [0.0, 0.0]
+    assert spectral.principal_eigenpair(empty)[0] == 0.0
+    assert spectral.lambda2_normalized_laplacian(single) == 0.0
+    assert spectral.ipr(np.zeros(0)) == 0.0
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_spectral.py -q
+```
+
+Очікується: `ModuleNotFoundError` або `AttributeError` — модуля `specad.spectral` ще немає.
+
+- [ ] **Крок 5: Реалізувати `src/specad/spectral.py`**
+
+Спершу `src/specad/__init__.py`:
+
+```python
+"""Виявлення DDoS/DoS-аномалій спектральними методами теорії графів."""
+
+__all__ = ["spectral"]
+```
+
+Далі `src/specad/spectral.py`:
+
+```python
+"""Спектральні характеристики графа вікна.
+
+Модуль не знає нічого про мережевий трафік: на вхід подається симетрична розріджена
+матриця, на вихід — спектральні величини. Усі функції терплять вироджені входи
+(нуль або одна вершина) і повертають для них нулі, бо порожні вікна трапляються.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import scipy.sparse as sp
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import eigsh
+
+DENSE_LIMIT = 200
+"""До цього розміру розкладаємо щільно: для малих графів це швидше й надійніше за eigsh."""
+
+LSYM_DENSE_LIMIT = 3000
+"""Межа щільного обчислення λ₂(L_sym) (за специфікацією, розділ 4.2)."""
+
+
+def top_eigenvalues(A: sp.spmatrix, k: int = 2) -> np.ndarray:
+    """k найбільших власних значень симетричної матриці, відсортовані за спаданням.
+
+    Якщо вершин менше, ніж потрібно значень, решта заповнюється нулями.
+    """
+    n = A.shape[0]
+    out = np.zeros(k, dtype=np.float64)
+    if n == 0:
+        return out
+    if n <= DENSE_LIMIT or k >= n - 1:
+        vals = np.linalg.eigvalsh(A.toarray().astype(np.float64))[::-1]
+    else:
+        vals = eigsh(A.astype(np.float64), k=k, which="LA", return_eigenvectors=False)
+        vals = np.sort(vals)[::-1]
+    m = min(k, vals.size)
+    out[:m] = vals[:m]
+    return out
+
+
+def principal_eigenpair(A: sp.spmatrix) -> tuple[float, np.ndarray]:
+    """(λ₁, v₁): найбільше власне значення та його власний вектор з ‖v₁‖₂ = 1."""
+    n = A.shape[0]
+    if n == 0:
+        return 0.0, np.zeros(0, dtype=np.float64)
+    if n <= DENSE_LIMIT:
+        vals, vecs = np.linalg.eigh(A.toarray().astype(np.float64))
+        return float(vals[-1]), np.asarray(vecs[:, -1], dtype=np.float64)
+    vals, vecs = eigsh(A.astype(np.float64), k=1, which="LA")
+    return float(vals[0]), np.asarray(vecs[:, 0], dtype=np.float64)
+
+
+def ipr(v: np.ndarray) -> float:
+    """Inverse participation ratio Σv⁴/(Σv²)²: 1/n для делокалізованого, ≈0.25 для зірки."""
+    if v.size == 0:
+        return 0.0
+    s2 = float(np.sum(np.square(v)))
+    if s2 == 0.0:
+        return 0.0
+    return float(np.sum(np.power(v, 4)) / s2**2)
+
+
+def largest_component(A: sp.csr_matrix) -> tuple[sp.csr_matrix, np.ndarray]:
+    """Підматриця найбільшої компоненти зв'язності та індекси її вершин у вихідній нумерації."""
+    n = A.shape[0]
+    if n == 0:
+        return A.tocsr(), np.zeros(0, dtype=np.int64)
+    n_comp, labels = connected_components(A, directed=False)
+    if n_comp == 1:
+        return A.tocsr(), np.arange(n, dtype=np.int64)
+    keep = np.flatnonzero(labels == int(np.argmax(np.bincount(labels))))
+    sub = A.tocsr()[keep][:, keep]
+    return sub, keep.astype(np.int64)
+
+
+def lambda2_normalized_laplacian(A: sp.csr_matrix) -> float:
+    """λ₂(L_sym) на найбільшій компоненті зв'язності; 0, якщо в ній менше двох вершин.
+
+    L_sym = I − D^(-1/2) A D^(-1/2), спектр лежить у [0, 2]. Для великих компонент
+    найменші власні значення беремо як 2 − λ_max(2I − L): матриця 2I − L невід'ємно
+    визначена, тому eigsh(which="LA") на ній стійкий.
+    """
+    B, _ = largest_component(A)
+    n = B.shape[0]
+    if n < 2:
+        return 0.0
+    deg = np.asarray(B.sum(axis=1), dtype=np.float64).ravel()
+    inv_sqrt = np.where(deg > 0, 1.0 / np.sqrt(np.where(deg > 0, deg, 1.0)), 0.0)
+    D = sp.diags(inv_sqrt)
+    L = (sp.eye(n) - D @ B @ D).tocsr()
+    if n <= LSYM_DENSE_LIMIT:
+        vals = np.linalg.eigvalsh(L.toarray())
+    else:
+        top = eigsh((2.0 * sp.eye(n) - L).tocsr(), k=2, which="LA", return_eigenvectors=False)
+        vals = np.sort(2.0 - top)
+    return float(np.sort(vals)[1])
+```
+
+- [ ] **Крок 6: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_spectral.py -q
+```
+
+Очікується: `8 passed`.
+
+- [ ] **Крок 7: Коміт**
+
+```bash
+git add pyproject.toml src/specad/__init__.py src/specad/spectral.py tests/test_spectral.py
+git commit -m "Додано спектральні ознаки графа та каркас пакета" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 2: Матриця суміжності вікна та збірка ознак
+
+**Файли:**
+- Створити: `src/specad/ipaddr.py`
+- Створити: `src/specad/graph.py`
+- Створити: `src/specad/features.py`
+- Тест: `tests/test_graph.py`, `tests/test_features.py`
+
+**Інтерфейси:**
+- Споживає: `spectral.principal_eigenpair`, `spectral.top_eigenvalues`, `spectral.ipr`, `spectral.lambda2_normalized_laplacian` із задачі 1.
+- Віддає: `ip_to_int(str) -> int`, `int_to_ip(int) -> str`, `build_adjacency(edges_df, weight="bin") -> tuple[csr_matrix, np.ndarray]`, `edge_weights(packets, weight) -> np.ndarray`, `window_features(edges_df, weight="log") -> dict`, константи `FEATURE_NAMES`, `WEIGHTS`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+`tests/test_graph.py`:
+
+```python
+"""Побудова матриці суміжності з агрегатів ребер вікна."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from specad.graph import build_adjacency, edge_weights
+from specad.ipaddr import int_to_ip, ip_to_int
+
+
+def edges(rows):
+    """rows: список (ip_a, ip_b, packets). Кінці подаються рядками для читабельності."""
+    return pd.DataFrame(
+        {
+            "ip_a": np.array([ip_to_int(a) for a, _, _ in rows], dtype=np.uint32),
+            "ip_b": np.array([ip_to_int(b) for _, b, _ in rows], dtype=np.uint32),
+            "packets": np.array([p for _, _, p in rows], dtype=np.int32),
+        }
+    )
+
+
+def test_ip_roundtrip():
+    assert ip_to_int("192.168.10.50") == 3232238130
+    assert int_to_ip(3232238130) == "192.168.10.50"
+
+
+def test_adjacency_is_symmetric_and_nodes_are_sorted():
+    A, nodes = build_adjacency(edges([("10.0.0.2", "10.0.0.1", 5), ("10.0.0.1", "10.0.0.3", 7)]))
+    assert nodes.tolist() == [ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2"), ip_to_int("10.0.0.3")]
+    dense = A.toarray()
+    assert np.allclose(dense, dense.T)
+    assert dense[0, 1] == 1.0 and dense[0, 2] == 1.0 and dense[1, 2] == 0.0
+
+
+def test_weight_schemes():
+    packets = np.array([1, 9, 99], dtype=np.int32)
+    assert edge_weights(packets, "bin").tolist() == [1.0, 1.0, 1.0]
+    assert np.allclose(edge_weights(packets, "log"), np.log1p([1.0, 9.0, 99.0]))
+    assert edge_weights(packets, "raw").tolist() == [1.0, 9.0, 99.0]
+    with pytest.raises(ValueError):
+        edge_weights(packets, "sqrt")
+
+
+def test_weighted_adjacency_uses_packets():
+    A, nodes = build_adjacency(edges([("10.0.0.1", "10.0.0.2", 9)]), weight="log")
+    assert np.isclose(A.toarray()[0, 1], np.log1p(9.0))
+
+
+def test_self_loops_are_dropped():
+    A, nodes = build_adjacency(edges([("10.0.0.1", "10.0.0.1", 4), ("10.0.0.1", "10.0.0.2", 1)]))
+    assert A.diagonal().tolist() == [0.0, 0.0]
+    assert A.nnz == 2
+
+
+def test_empty_window_gives_empty_matrix():
+    A, nodes = build_adjacency(edges([]))
+    assert A.shape == (0, 0) and nodes.size == 0
+```
+
+`tests/test_features.py`:
+
+```python
+"""Збірка вектора ознак вікна та локалізація жертви."""
+import numpy as np
+import pandas as pd
+
+from specad.features import FEATURE_NAMES, window_features
+from specad.ipaddr import ip_to_int
+
+VICTIM = "192.168.10.50"
+
+
+def star_edges(n_bots: int, packets: int = 1) -> pd.DataFrame:
+    """Зірка: n_bots ботів з 198.18.x.x по одному ребру до жертви."""
+    bots = [ip_to_int(f"198.18.{i // 256}.{i % 256}") for i in range(n_bots)]
+    victim = ip_to_int(VICTIM)
+    a = np.array([min(b, victim) for b in bots], dtype=np.uint32)
+    b = np.array([max(b, victim) for b in bots], dtype=np.uint32)
+    return pd.DataFrame(
+        {"ip_a": a, "ip_b": b, "packets": np.full(n_bots, packets, dtype=np.int32)}
+    )
+
+
+def test_all_feature_names_present():
+    f = window_features(star_edges(20))
+    for name in FEATURE_NAMES:
+        assert name in f
+    assert f["n_nodes"] == 21 and f["n_edges"] == 20
+
+
+def test_star_features_match_theory():
+    n = 300
+    f = window_features(star_edges(n))
+    assert np.isclose(f["lambda1_bin"], np.sqrt(n), rtol=1e-5)
+    assert np.isclose(f["gap_bin"], np.sqrt(n), rtol=1e-5)
+    assert np.isclose(f["ipr_v1"], 0.25 + 1.0 / (4 * n), rtol=1e-4)
+    assert np.isclose(f["lambda2_lsym"], 1.0, rtol=1e-5)
+
+
+def test_victim_is_localized_by_principal_eigenvector():
+    f = window_features(star_edges(50))
+    assert f["victim_top1"] == ip_to_int(VICTIM)
+    assert ip_to_int(VICTIM) in f["victim_top3"]
+    assert len(f["victim_top3"]) == 3
+
+
+def test_weighted_feature_reacts_to_packet_counts():
+    light = window_features(star_edges(50, packets=1))
+    heavy = window_features(star_edges(50, packets=1000))
+    assert np.isclose(light["lambda1_bin"], heavy["lambda1_bin"], rtol=1e-6)
+    assert heavy["lambda1_w"] > light["lambda1_w"]
+
+
+def test_empty_window_gives_zero_features():
+    f = window_features(star_edges(0))
+    assert f["n_nodes"] == 0 and f["lambda1_bin"] == 0.0 and f["victim_top1"] == 0
+    assert f["victim_top3"] == []
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_graph.py tests/test_features.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.graph'`.
+
+- [ ] **Крок 3: Реалізувати три модулі**
+
+`src/specad/ipaddr.py`:
+
+```python
+"""Перетворення IPv4 між рядком і цілим числом. Усередині конвеєра IP — завжди uint32."""
+
+from __future__ import annotations
+
+import ipaddress
+
+
+def ip_to_int(address: str) -> int:
+    """'192.168.10.50' → 3232238130."""
+    return int(ipaddress.IPv4Address(address))
+
+
+def int_to_ip(value: int) -> str:
+    """3232238130 → '192.168.10.50'."""
+    return str(ipaddress.IPv4Address(int(value)))
+```
+
+`src/specad/graph.py`:
+
+```python
+"""Побудова розрідженої симетричної матриці суміжності вікна з агрегатів ребер."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+WEIGHTS = ("bin", "log", "raw")
+"""Схеми ваг ребра: наявність зв'язку, log(1+пакети), кількість пакетів."""
+
+
+def edge_weights(packets: np.ndarray, weight: str) -> np.ndarray:
+    """Ваги ребер за вибраною схемою."""
+    if weight == "bin":
+        return np.ones(len(packets), dtype=np.float64)
+    if weight == "log":
+        return np.log1p(np.asarray(packets, dtype=np.float64))
+    if weight == "raw":
+        return np.asarray(packets, dtype=np.float64)
+    raise ValueError(f"невідома схема ваг: {weight!r}, очікується одна з {WEIGHTS}")
+
+
+def build_adjacency(
+    edges: pd.DataFrame, weight: str = "bin"
+) -> tuple[sp.csr_matrix, np.ndarray]:
+    """Агрегати ребер вікна → (A, nodes), де nodes[i] — IP вершини з індексом i.
+
+    edges: колонки ip_a, ip_b, packets. Матриця симетрична, петлі відкидаються.
+    """
+    if len(edges) == 0:
+        return sp.csr_matrix((0, 0)), np.zeros(0, dtype=np.uint32)
+    ip_a = edges["ip_a"].to_numpy()
+    ip_b = edges["ip_b"].to_numpy()
+    nodes, inv = np.unique(np.concatenate([ip_a, ip_b]), return_inverse=True)
+    half = len(edges)
+    w = edge_weights(edges["packets"].to_numpy(), weight)
+    n = len(nodes)
+    A = sp.coo_matrix((w, (inv[:half], inv[half:])), shape=(n, n))
+    A = (A + A.T).tocsr()
+    A.setdiag(0.0)
+    A.eliminate_zeros()
+    return A, nodes.astype(np.uint32)
+```
+
+`src/specad/features.py`:
+
+```python
+"""Збірка вектора спектральних ознак одного вікна та локалізація жертви."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from . import spectral
+from .graph import build_adjacency
+
+FEATURE_NAMES = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+"""Ознаки, які бачить спектральний детектор (решта полів — контекст і метадані)."""
+
+
+def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
+    """Ознаки одного вікна за його агрегатами ребер.
+
+    weight задає схему ваг для lambda1_w; структурні ознаки завжди рахуються на A_bin.
+    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁.
+    """
+    A_bin, nodes = build_adjacency(edges, weight="bin")
+    A_w, _ = build_adjacency(edges, weight=weight)
+    lam1_bin, v1 = spectral.principal_eigenpair(A_bin)
+    vals = spectral.top_eigenvalues(A_bin, k=2)
+    if v1.size:
+        order = np.argsort(-np.abs(v1))[:3]
+        top3 = [int(nodes[i]) for i in order]
+    else:
+        top3 = []
+    return {
+        "lambda1_bin": float(lam1_bin),
+        "lambda1_w": float(spectral.top_eigenvalues(A_w, k=1)[0]),
+        "gap_bin": float(vals[0] - vals[1]),
+        "ipr_v1": spectral.ipr(v1),
+        "lambda2_lsym": spectral.lambda2_normalized_laplacian(A_bin),
+        "n_nodes": int(A_bin.shape[0]),
+        "n_edges": int(len(edges)),
+        "victim_top1": top3[0] if top3 else 0,
+        "victim_top3": top3,
+    }
+```
+
+- [ ] **Крок 4: Запустити тести, переконатися, що проходять**
+
+```bash
+.venv/bin/pytest tests/test_graph.py tests/test_features.py -q
+```
+
+Очікується: `11 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/ipaddr.py src/specad/graph.py src/specad/features.py tests/test_graph.py tests/test_features.py
+git commit -m "Додано побудову матриці суміжності вікна та збірку ознак" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 3: Агрегація потоку пакетів у вікна
+
+**Файли:**
+- Створити: `src/specad/windowing.py`
+- Тест: `tests/test_windowing.py`
+
+**Інтерфейси:**
+- Споживає: нічого з попередніх задач.
+- Віддає: `shannon_entropy(counts) -> float`, `iter_window_aggregates(records, ts0, dt) -> Iterator[tuple[pd.DataFrame, dict]]`, `aggregate(records, ts0, dt) -> tuple[pd.DataFrame, pd.DataFrame]`. Запис потоку — кортеж `(ts: float, src: int, dst: int, length: int)`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_windowing.py`:
+
+```python
+"""Агрегація пакетів у ребра вікон і підсумки вікон."""
+import numpy as np
+
+from specad.ipaddr import ip_to_int
+from specad.windowing import aggregate, iter_window_aggregates, shannon_entropy
+
+A = ip_to_int("10.0.0.1")
+B = ip_to_int("10.0.0.2")
+C = ip_to_int("10.0.0.3")
+TS0 = 1000.0
+DT = 10.0
+
+
+def test_shannon_entropy():
+    assert shannon_entropy([]) == 0.0
+    assert shannon_entropy([5]) == 0.0
+    assert np.isclose(shannon_entropy([2, 2]), 1.0)
+    assert np.isclose(shannon_entropy([2, 1, 1]), 1.5)
+    assert np.isclose(shannon_entropy([3, 1]), 0.8112781, rtol=1e-6)
+
+
+def test_both_directions_collapse_into_one_edge():
+    edges, windows = aggregate(
+        [(1000.0, A, B, 100), (1001.0, B, A, 200)], ts0=TS0, dt=DT
+    )
+    assert len(edges) == 1
+    row = edges.iloc[0]
+    assert (row["ip_a"], row["ip_b"]) == (A, B)
+    assert row["packets"] == 2 and row["bytes"] == 300
+    assert windows.iloc[0]["n_edges"] == 1 and windows.iloc[0]["n_nodes"] == 2
+
+
+def test_entropies_use_direction_before_it_is_collapsed():
+    records = [
+        (1000.0, A, B, 10),
+        (1001.0, A, B, 10),
+        (1002.0, B, A, 10),
+        (1003.0, A, C, 10),
+    ]
+    _, windows = aggregate(records, ts0=TS0, dt=DT)
+    w = windows.iloc[0]
+    assert np.isclose(w["entropy_src"], 0.8112781, rtol=1e-6)  # A:3, B:1
+    assert np.isclose(w["entropy_dst"], 1.5, rtol=1e-6)  # B:2, A:1, C:1
+    assert w["packets"] == 4 and w["bytes"] == 40
+
+
+def test_window_boundary_is_left_closed():
+    edges, windows = aggregate(
+        [(1009.999, A, B, 1), (1010.0, A, C, 1)], ts0=TS0, dt=DT
+    )
+    assert edges["window_id"].tolist() == [0, 1]
+    assert windows["window_id"].tolist() == [0, 1]
+    assert windows["win_start_ts"].tolist() == [1000.0, 1010.0]
+
+
+def test_windows_without_packets_are_still_emitted():
+    edges, windows = aggregate(
+        [(1000.0, A, B, 1), (1035.0, A, B, 1)], ts0=TS0, dt=DT
+    )
+    assert windows["window_id"].tolist() == [0, 1, 2, 3]
+    assert windows["packets"].tolist() == [1, 0, 0, 1]
+    assert windows["n_nodes"].tolist() == [2, 0, 0, 2]
+    assert edges["window_id"].tolist() == [0, 3]
+
+
+def test_late_packet_is_counted_in_current_window_and_tallied():
+    edges, windows = aggregate(
+        [(1015.0, A, B, 1), (1002.0, A, C, 1)], ts0=TS0, dt=DT
+    )
+    assert windows["window_id"].tolist() == [1]
+    assert windows.iloc[0]["late_packets"] == 1
+    assert windows.iloc[0]["packets"] == 2
+    assert sorted(edges["ip_b"].tolist()) == sorted([B, C])
+
+
+def test_iterator_yields_one_pair_per_window():
+    out = list(iter_window_aggregates([(1000.0, A, B, 1), (1012.0, A, C, 1)], TS0, DT))
+    assert [summary["window_id"] for _, summary in out] == [0, 1]
+    assert all(set(df.columns) >= {"window_id", "win_start_ts", "ip_a", "ip_b", "packets", "bytes"} for df, _ in out)
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_windowing.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.windowing'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/windowing.py`**
+
+```python
+"""Агрегація потоку пакетів у ребра вікон та підсумки вікон.
+
+Потік обробляється строго потоково: у пам'яті живе лише одне вікно, тому денний PCAP
+на 10+ ГБ проходить за один раз. Пакети вважаються впорядкованими за часом майже всюди;
+пакет із часом раніше поточного вікна зараховується до поточного вікна і додатково
+враховується в late_packets, щоб такі випадки не зникали тихо.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable, Iterator
+
+import numpy as np
+import pandas as pd
+
+WINDOW_COLUMNS = (
+    "window_id",
+    "win_start_ts",
+    "packets",
+    "bytes",
+    "n_nodes",
+    "n_edges",
+    "entropy_src",
+    "entropy_dst",
+    "late_packets",
+)
+
+
+def shannon_entropy(counts: Iterable[int]) -> float:
+    """Ентропія Шеннона (у бітах) розподілу, заданого лічильниками."""
+    c = np.fromiter((x for x in counts if x > 0), dtype=np.float64)
+    if c.size == 0:
+        return 0.0
+    p = c / c.sum()
+    return float(-(p * np.log2(p)).sum())
+
+
+def _edges_frame(window_id: int, start_ts: float, edges: dict) -> pd.DataFrame:
+    keys = list(edges.keys())
+    return pd.DataFrame(
+        {
+            "window_id": np.full(len(keys), window_id, dtype=np.int32),
+            "win_start_ts": np.full(len(keys), start_ts, dtype=np.float64),
+            "ip_a": np.array([k[0] for k in keys], dtype=np.uint32),
+            "ip_b": np.array([k[1] for k in keys], dtype=np.uint32),
+            "packets": np.array([edges[k][0] for k in keys], dtype=np.int32),
+            "bytes": np.array([edges[k][1] for k in keys], dtype=np.int64),
+        }
+    )
+
+
+def _summary(
+    window_id: int,
+    start_ts: float,
+    edges: dict,
+    src_counts: dict,
+    dst_counts: dict,
+    packets: int,
+    total_bytes: int,
+    late: int,
+) -> dict:
+    return {
+        "window_id": int(window_id),
+        "win_start_ts": float(start_ts),
+        "packets": int(packets),
+        "bytes": int(total_bytes),
+        "n_nodes": len(set(src_counts) | set(dst_counts)),
+        "n_edges": len(edges),
+        "entropy_src": shannon_entropy(src_counts.values()),
+        "entropy_dst": shannon_entropy(dst_counts.values()),
+        "late_packets": int(late),
+    }
+
+
+def iter_window_aggregates(
+    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+) -> Iterator[tuple[pd.DataFrame, dict]]:
+    """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми."""
+    cur: int | None = None
+    edges: dict[tuple[int, int], list[int]] = {}
+    src_counts: dict[int, int] = {}
+    dst_counts: dict[int, int] = {}
+    packets = 0
+    total_bytes = 0
+    late = 0
+
+    for ts, src, dst, length in records:
+        wid = int((ts - ts0) // dt)
+        if cur is None:
+            cur = wid
+        elif wid > cur:
+            yield (
+                _edges_frame(cur, ts0 + cur * dt, edges),
+                _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late),
+            )
+            for empty_id in range(cur + 1, wid):
+                yield (
+                    _edges_frame(empty_id, ts0 + empty_id * dt, {}),
+                    _summary(empty_id, ts0 + empty_id * dt, {}, {}, {}, 0, 0, 0),
+                )
+            edges, src_counts, dst_counts = {}, {}, {}
+            packets, total_bytes, late = 0, 0, 0
+            cur = wid
+        elif wid < cur:
+            late += 1
+
+        key = (src, dst) if src <= dst else (dst, src)
+        slot = edges.get(key)
+        if slot is None:
+            edges[key] = [1, length]
+        else:
+            slot[0] += 1
+            slot[1] += length
+        src_counts[src] = src_counts.get(src, 0) + 1
+        dst_counts[dst] = dst_counts.get(dst, 0) + 1
+        packets += 1
+        total_bytes += length
+
+    if cur is not None:
+        yield (
+            _edges_frame(cur, ts0 + cur * dt, edges),
+            _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late),
+        )
+
+
+def aggregate(
+    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Зручна обгортка для тестів і малих файлів: усі вікна в двох таблицях."""
+    edge_frames: list[pd.DataFrame] = []
+    summaries: list[dict] = []
+    for edges_df, summary in iter_window_aggregates(records, ts0, dt):
+        if len(edges_df):
+            edge_frames.append(edges_df)
+        summaries.append(summary)
+    edges = (
+        pd.concat(edge_frames, ignore_index=True)
+        if edge_frames
+        else _edges_frame(0, ts0, {})
+    )
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    return edges, windows
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_windowing.py -q
+```
+
+Очікується: `7 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/windowing.py tests/test_windowing.py
+git commit -m "Додано потокову агрегацію пакетів у вікна" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 4: Читання PCAP і CLI етапу 1
+
+**Файли:**
+- Створити: `src/specad/io_pcap.py`
+- Створити: `scripts/extract_edges.py`
+- Тест: `tests/test_io_pcap.py`, `tests/test_extract_edges_cli.py`
+
+**Інтерфейси:**
+- Споживає: `iter_window_aggregates` із задачі 3.
+- Віддає: `iter_packets(path) -> Iterator[tuple[float, int, int, int]]`, CLI `scripts/extract_edges.py --pcap ... --day ... --dt 30 --out-dir data [--max-packets N]`, схеми `EDGE_SCHEMA`, `WINDOW_SCHEMA` у скрипті.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+`tests/test_io_pcap.py`:
+
+```python
+"""Читання PCAP: беремо лише IPv4, решту пропускаємо."""
+import socket
+
+import dpkt
+
+from specad.io_pcap import iter_packets
+from specad.ipaddr import ip_to_int
+
+
+def ip_packet(src: str, dst: str) -> bytes:
+    ip = dpkt.ip.IP(
+        src=socket.inet_aton(src),
+        dst=socket.inet_aton(dst),
+        p=dpkt.ip.IP_PROTO_TCP,
+        data=dpkt.tcp.TCP(sport=40000, dport=80),
+    )
+    ip.len = len(bytes(ip))
+    eth = dpkt.ethernet.Ethernet(
+        src=b"\x00\x01\x02\x03\x04\x05",
+        dst=b"\x06\x07\x08\x09\x0a\x0b",
+        type=dpkt.ethernet.ETH_TYPE_IP,
+        data=ip,
+    )
+    return bytes(eth)
+
+
+def arp_packet() -> bytes:
+    eth = dpkt.ethernet.Ethernet(
+        src=b"\x00\x01\x02\x03\x04\x05",
+        dst=b"\xff\xff\xff\xff\xff\xff",
+        type=dpkt.ethernet.ETH_TYPE_ARP,
+        data=dpkt.arp.ARP(),
+    )
+    return bytes(eth)
+
+
+def write_pcap(path, packets):
+    with open(path, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh)
+        for ts, buf in packets:
+            writer.writepkt(buf, ts=ts)
+
+
+def test_reads_ipv4_and_skips_arp(tmp_path):
+    p = tmp_path / "sample.pcap"
+    write_pcap(
+        p,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1000.5, arp_packet()),
+            (1001.0, ip_packet("10.0.0.2", "10.0.0.1")),
+        ],
+    )
+    records = list(iter_packets(p))
+    assert len(records) == 2
+    ts, src, dst, length = records[0]
+    assert ts == 1000.0
+    assert src == ip_to_int("10.0.0.1") and dst == ip_to_int("10.0.0.2")
+    assert length == len(ip_packet("10.0.0.1", "10.0.0.2"))
+    assert records[1][1] == ip_to_int("10.0.0.2")
+
+
+def test_is_a_generator_not_a_list(tmp_path):
+    p = tmp_path / "sample.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    gen = iter_packets(p)
+    assert next(gen)[1] == ip_to_int("10.0.0.1")
+```
+
+`tests/test_extract_edges_cli.py`:
+
+```python
+"""CLI етапу 1 має покласти на диск два parquet із правильними схемами."""
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from specad.ipaddr import ip_to_int
+from tests.test_io_pcap import ip_packet, write_pcap
+
+
+def test_cli_writes_edges_and_windows(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1001.0, ip_packet("10.0.0.1", "10.0.0.3")),
+            (1042.0, ip_packet("10.0.0.1", "10.0.0.2")),
+        ],
+    )
+    out = tmp_path / "data"
+    cmd = [
+        sys.executable,
+        str(Path("scripts/extract_edges.py")),
+        "--pcap", str(pcap),
+        "--day", "monday",
+        "--dt", "30",
+        "--out-dir", str(out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    edges = pd.read_parquet(out / "edges" / "monday_w30.parquet")
+    windows = pd.read_parquet(out / "windows" / "monday_w30.parquet")
+
+    assert edges["window_id"].tolist() == [0, 0, 1]
+    assert str(edges["ip_a"].dtype) == "uint32" and str(edges["bytes"].dtype) == "int64"
+    assert windows["window_id"].tolist() == [0, 1]
+    assert windows["packets"].tolist() == [2, 1]
+    assert windows["n_nodes"].tolist() == [3, 2]
+    assert set(edges["ip_a"]) == {ip_to_int("10.0.0.1")}
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.io_pcap'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/io_pcap.py`**
+
+```python
+"""Потокове читання PCAP/PCAPNG: віддаємо лише IPv4-пакети."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import BinaryIO, Iterator
+
+import dpkt
+
+PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+
+
+def _reader(fh: BinaryIO):
+    """PCAP чи PCAPNG — визначаємо за магічними байтами."""
+    magic = fh.read(4)
+    fh.seek(0)
+    if magic == PCAPNG_MAGIC:
+        return dpkt.pcapng.Reader(fh)
+    return dpkt.pcap.Reader(fh)
+
+
+def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
+    """Віддає (ts, src_ip, dst_ip, length) для кожного IPv4-пакета файлу.
+
+    length — повний розмір кадру на дроті. Не-IPv4 (ARP, IPv6) і пакети, які не
+    розбираються, пропускаються.
+    """
+    with open(path, "rb") as fh:
+        for ts, buf in _reader(fh):
+            try:
+                eth = dpkt.ethernet.Ethernet(buf)
+            except (dpkt.UnpackError, IndexError):
+                continue
+            ip = eth.data
+            if not isinstance(ip, dpkt.ip.IP):
+                continue
+            yield (
+                float(ts),
+                int.from_bytes(ip.src, "big"),
+                int.from_bytes(ip.dst, "big"),
+                len(buf),
+            )
+```
+
+- [ ] **Крок 4: Реалізувати `scripts/extract_edges.py`**
+
+```python
+#!/usr/bin/env python3
+"""Етап 1: PCAP → агрегати ребер по вікнах і підсумки вікон.
+
+Приклад:
+    .venv/bin/python scripts/extract_edges.py \
+        --pcap data/raw/Monday-WorkingHours.pcap --day monday --dt 30
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from specad.io_pcap import iter_packets  # noqa: E402
+from specad.windowing import WINDOW_COLUMNS, iter_window_aggregates  # noqa: E402
+
+EDGE_SCHEMA = pa.schema(
+    [
+        ("window_id", pa.int32()),
+        ("win_start_ts", pa.float64()),
+        ("ip_a", pa.uint32()),
+        ("ip_b", pa.uint32()),
+        ("packets", pa.int32()),
+        ("bytes", pa.int64()),
+    ]
+)
+
+WINDOW_SCHEMA = pa.schema(
+    [
+        ("window_id", pa.int32()),
+        ("win_start_ts", pa.float64()),
+        ("packets", pa.int64()),
+        ("bytes", pa.int64()),
+        ("n_nodes", pa.int32()),
+        ("n_edges", pa.int32()),
+        ("entropy_src", pa.float64()),
+        ("entropy_dst", pa.float64()),
+        ("late_packets", pa.int32()),
+    ]
+)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="PCAP → агрегати ребер по вікнах")
+    ap.add_argument("--pcap", required=True, help="шлях до PCAP/PCAPNG")
+    ap.add_argument("--day", required=True, help="мітка дня, напр. monday")
+    ap.add_argument("--dt", type=float, default=30.0, help="довжина вікна в секундах")
+    ap.add_argument("--out-dir", default="data", help="куди писати edges/ і windows/")
+    ap.add_argument(
+        "--max-packets",
+        type=int,
+        default=0,
+        help="обробити лише перші N пакетів (0 — усі); для швидких перевірок",
+    )
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    (out_dir / "edges").mkdir(parents=True, exist_ok=True)
+    (out_dir / "windows").mkdir(parents=True, exist_ok=True)
+    tag = f"{args.day}_w{int(args.dt)}"
+    edges_path = out_dir / "edges" / f"{tag}.parquet"
+    windows_path = out_dir / "windows" / f"{tag}.parquet"
+
+    records = iter_packets(args.pcap)
+    if args.max_packets:
+        records = itertools.islice(records, args.max_packets)
+    try:
+        first = next(records)
+    except StopIteration:
+        raise SystemExit("у файлі немає IPv4-пакетів")
+    ts0 = first[0]
+    records = itertools.chain([first], records)
+
+    summaries: list[dict] = []
+    started = time.monotonic()
+    with pq.ParquetWriter(edges_path, EDGE_SCHEMA, compression="zstd") as writer:
+        for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
+            if len(edges_df):
+                writer.write_table(pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False))
+            summaries.append(summary)
+            if len(summaries) % 200 == 0:
+                done = len(summaries)
+                print(
+                    f"{done} вікон, {time.monotonic() - started:.0f} с",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    pq.write_table(
+        pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
+        windows_path,
+        compression="zstd",
+    )
+    total_late = int(windows["late_packets"].sum())
+    print(
+        f"готово: {len(windows)} вікон, {int(windows['packets'].sum())} пакетів, "
+        f"запізнілих {total_late}; {edges_path}, {windows_path}"
+    )
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Крок 5: Запустити тести, переконатися, що проходять**
+
+```bash
+.venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
+```
+
+Очікується: `3 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
+
+- [ ] **Крок 6: Коміт**
+
+```bash
+git add src/specad/io_pcap.py scripts/extract_edges.py tests/test_io_pcap.py tests/test_extract_edges_cli.py tests/__init__.py
+git commit -m "Додано читання PCAP і CLI етапу 1" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 5: Синтетична інжекція DDoS
+
+**Файли:**
+- Створити: `src/specad/injection.py`
+- Тест: `tests/test_injection.py`
+
+**Інтерфейси:**
+- Споживає: `ip_to_int` із задачі 2; контракт таблиці ребер із задачі 3.
+- Віддає: `InjectionConfig` (поля `scenario`, `n_bots`, `volume_ratio`, `victim`, `duration`, `bytes_per_packet`, `seed`), `SCENARIO_DEFAULTS`, `config_for(scenario, n_bots, victim, **over) -> InjectionConfig`, `bot_ips(n_bots, seed, exclude) -> np.ndarray`, `choose_start_windows(windows, n_positions, duration, seed) -> list[int]`, `inject(edges, cfg, start_window, median_packets) -> pd.DataFrame`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_injection.py`:
+
+```python
+"""Синтетична інжекція DDoS на рівні агрегатів ребер вікна."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from specad.injection import (
+    SCENARIO_DEFAULTS,
+    bot_ips,
+    choose_start_windows,
+    config_for,
+    inject,
+)
+from specad.ipaddr import ip_to_int
+
+VICTIM = ip_to_int("192.168.10.50")
+
+
+def background(n_windows: int = 10) -> pd.DataFrame:
+    """Простий фон: у кожному вікні одне ребро 10.0.0.1 ↔ жертва на 100 пакетів."""
+    a = min(ip_to_int("10.0.0.1"), VICTIM)
+    b = max(ip_to_int("10.0.0.1"), VICTIM)
+    return pd.DataFrame(
+        {
+            "window_id": np.arange(n_windows, dtype=np.int32),
+            "win_start_ts": 1000.0 + 30.0 * np.arange(n_windows),
+            "ip_a": np.full(n_windows, a, dtype=np.uint32),
+            "ip_b": np.full(n_windows, b, dtype=np.uint32),
+            "packets": np.full(n_windows, 100, dtype=np.int32),
+            "bytes": np.full(n_windows, 60000, dtype=np.int64),
+        }
+    )
+
+
+def test_bot_ips_are_unique_and_outside_background():
+    exclude = {ip_to_int("198.18.0.7")}
+    ips = bot_ips(500, seed=0, exclude=exclude)
+    assert ips.size == 500
+    assert len(set(ips.tolist())) == 500
+    assert ip_to_int("198.18.0.7") not in set(ips.tolist())
+    lo, hi = ip_to_int("198.18.0.0"), ip_to_int("198.19.255.255")
+    assert all(lo <= int(ip) <= hi for ip in ips)
+
+
+def test_bot_ips_are_reproducible():
+    assert bot_ips(50, seed=7, exclude=set()).tolist() == bot_ips(50, seed=7, exclude=set()).tolist()
+    assert bot_ips(50, seed=7, exclude=set()).tolist() != bot_ips(50, seed=8, exclude=set()).tolist()
+
+
+def test_inject_adds_one_edge_per_bot_in_each_affected_window():
+    cfg = config_for("S1", n_bots=40, victim=VICTIM, duration=2)
+    out = inject(background(), cfg, start_window=3, median_packets=100.0)
+    added = out[out["ip_a"].isin(bot_ips(40, cfg.seed, set())) | out["ip_b"].isin(bot_ips(40, cfg.seed, set()))]
+    assert sorted(added["window_id"].unique().tolist()) == [3, 4]
+    assert len(added) == 80
+    assert len(out) == len(background()) + 80
+
+
+def test_injected_volume_follows_volume_ratio():
+    cfg = config_for("S1", n_bots=20, victim=VICTIM, volume_ratio=2.0)
+    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    extra = out[out["window_id"] == 0]["packets"].sum() - 100
+    assert 0.8 * 200 <= extra <= 1.2 * 200
+
+
+def test_stealth_scenario_adds_little_volume_but_many_nodes():
+    # медіана фону тут велика, інакше 200 ботів по одному пакету самі собою дають обсяг
+    # більший за 0.2× медіани: менше ніж один пакет на бота не буває
+    cfg = config_for("S2", n_bots=200, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=100_000.0)
+    w0 = out[out["window_id"] == 0]
+    assert len(w0) == 201
+    added = w0["packets"].sum() - 100
+    assert added <= 0.2 * 100_000  # обсяг у межах сценарію S2
+    assert added >= 200  # але кожен бот дає хоча б один пакет
+
+def test_spoofed_scenario_gives_one_or_two_packets_per_bot():
+    cfg = config_for("S4", n_bots=1000, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] <= 2)]
+    assert len(injected) == 1000
+    assert injected["packets"].max() <= 2
+
+
+def test_canonical_edge_order_is_preserved():
+    cfg = config_for("S1", n_bots=10, victim=VICTIM)
+    out = inject(background(), cfg, start_window=1, median_packets=100.0)
+    assert (out["ip_a"] < out["ip_b"]).all()
+    assert str(out["ip_a"].dtype) == "uint32" and str(out["packets"].dtype) == "int32"
+
+
+def test_choose_start_windows_is_reproducible_and_fits_inside_the_day():
+    windows = pd.DataFrame({"window_id": np.arange(100, dtype=np.int32)})
+    first = choose_start_windows(windows, n_positions=20, duration=3, seed=0)
+    assert first == choose_start_windows(windows, n_positions=20, duration=3, seed=0)
+    assert len(first) == 20 and len(set(first)) == 20
+    assert max(first) <= 97
+
+
+def test_unknown_scenario_is_rejected():
+    with pytest.raises(ValueError):
+        config_for("S9", n_bots=10, victim=VICTIM)
+    assert set(SCENARIO_DEFAULTS) == {"S1", "S2", "S3", "S4"}
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_injection.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.injection'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/injection.py`**
+
+```python
+"""Синтетична інжекція DDoS на рівні агрегатів ребер вікна.
+
+Інжекція працює не з пакетами, а з уже агрегованими ребрами: для моделі графа це
+еквівалентно, але значно простіше й швидше. Сценарії S1–S4 описані в специфікації,
+розділ 5.2. IP ботів беруться з 198.18.0.0/15 (benchmarking range за RFC 2544),
+якого в реальному трафіку немає.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+import pandas as pd
+
+from .ipaddr import ip_to_int
+
+BOT_NET_START = ip_to_int("198.18.0.0")
+BOT_NET_SIZE = 1 << 17
+
+SCENARIO_DEFAULTS: dict[str, dict] = {
+    "S1": {"volume_ratio": 1.0, "bytes_per_packet": 500, "max_packets_per_bot": 0},
+    "S2": {"volume_ratio": 0.2, "bytes_per_packet": 500, "max_packets_per_bot": 5},
+    "S3": {"volume_ratio": 2.0, "bytes_per_packet": 1500, "max_packets_per_bot": 0},
+    "S4": {"volume_ratio": 0.5, "bytes_per_packet": 64, "max_packets_per_bot": 2},
+}
+"""Типові параметри сценаріїв; max_packets_per_bot = 0 означає «без обмеження»."""
+
+
+@dataclass(frozen=True)
+class InjectionConfig:
+    """Конфігурація однієї інжекції."""
+
+    scenario: str
+    n_bots: int
+    victim: int
+    volume_ratio: float
+    duration: int = 1
+    bytes_per_packet: int = 500
+    max_packets_per_bot: int = 0
+    seed: int = 0
+
+
+def config_for(scenario: str, n_bots: int, victim: int, **overrides) -> InjectionConfig:
+    """Конфігурація сценарію з типовими параметрами, які можна перекрити."""
+    if scenario not in SCENARIO_DEFAULTS:
+        raise ValueError(f"невідомий сценарій: {scenario!r}, очікується один з {sorted(SCENARIO_DEFAULTS)}")
+    base = InjectionConfig(scenario=scenario, n_bots=n_bots, victim=victim, **SCENARIO_DEFAULTS[scenario])
+    return replace(base, **overrides) if overrides else base
+
+
+def bot_ips(n_bots: int, seed: int, exclude: set[int]) -> np.ndarray:
+    """n_bots різних IP з 198.18.0.0/15, жодного з exclude. Відтворювано за seed."""
+    rng = np.random.default_rng(seed)
+    chosen: list[int] = []
+    seen: set[int] = set()
+    while len(chosen) < n_bots:
+        batch = BOT_NET_START + rng.integers(0, BOT_NET_SIZE, size=max(n_bots - len(chosen), 16))
+        for ip in batch.tolist():
+            if ip in seen or ip in exclude:
+                continue
+            seen.add(ip)
+            chosen.append(ip)
+            if len(chosen) == n_bots:
+                break
+    return np.array(chosen, dtype=np.uint32)
+
+
+def choose_start_windows(
+    windows: pd.DataFrame, n_positions: int, duration: int, seed: int
+) -> list[int]:
+    """n_positions різних початкових вікон так, щоб атака вміщалася в день."""
+    ids = np.sort(windows["window_id"].to_numpy())
+    usable = ids[: max(len(ids) - duration + 1, 1)]
+    if n_positions > len(usable):
+        raise ValueError(f"позицій {n_positions} більше, ніж доступних вікон {len(usable)}")
+    rng = np.random.default_rng(seed)
+    picked = rng.choice(usable, size=n_positions, replace=False)
+    return sorted(int(x) for x in picked)
+
+
+def _packets_per_bot(cfg: InjectionConfig, median_packets: float) -> int:
+    total = max(cfg.n_bots, int(round(cfg.volume_ratio * median_packets)))
+    per_bot = max(1, total // cfg.n_bots)
+    if cfg.max_packets_per_bot:
+        per_bot = min(per_bot, cfg.max_packets_per_bot)
+    return per_bot
+
+
+def inject(
+    edges: pd.DataFrame, cfg: InjectionConfig, start_window: int, median_packets: float
+) -> pd.DataFrame:
+    """Копія edges із доданими ребрами бот→жертва у вікнах [start_window, +duration)."""
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    bots = bot_ips(cfg.n_bots, cfg.seed, exclude)
+    per_bot = _packets_per_bot(cfg, median_packets)
+    victim = np.uint32(cfg.victim)
+
+    ts_by_window = (
+        edges.drop_duplicates("window_id").set_index("window_id")["win_start_ts"].to_dict()
+    )
+    frames = [edges]
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в агрегатах ребер")
+        a = np.minimum(bots, victim)
+        b = np.maximum(bots, victim)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "window_id": np.full(cfg.n_bots, wid, dtype=np.int32),
+                    "win_start_ts": np.full(cfg.n_bots, ts_by_window[wid], dtype=np.float64),
+                    "ip_a": a.astype(np.uint32),
+                    "ip_b": b.astype(np.uint32),
+                    "packets": np.full(cfg.n_bots, per_bot, dtype=np.int32),
+                    "bytes": np.full(cfg.n_bots, per_bot * cfg.bytes_per_packet, dtype=np.int64),
+                }
+            )
+        )
+    out = pd.concat(frames, ignore_index=True)
+    return out.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_injection.py -q
+```
+
+Очікується: `9 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/injection.py tests/test_injection.py
+git commit -m "Додано синтетичну інжекцію DDoS (сценарії S1-S4)" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 6: Розмітка вікон за атаками CIC-IDS2017
+
+**Файли:**
+- Створити: `src/specad/labels.py`
+- Тест: `tests/test_labels.py`
+
+**Інтерфейси:**
+- Споживає: `ip_to_int` із задачі 2; контракти таблиць ребер і вікон.
+- Віддає: `AttackInterval` (поля `name`, `start`, `end`, `victim`), `CICIDS2017: dict[str, tuple[AttackInterval, ...]]`, `label_windows(windows, intervals, dt, tz_offset_hours) -> np.ndarray`, `victim_packet_rate(edges, victim_ip) -> pd.Series`, `victims_of(intervals) -> tuple[int, ...]`.
+
+> **Увага виконавцю:** інтервали й IP у `CICIDS2017` — це початкові значення з опису датасету. Перед використанням у розділі 4 роботи їх **обов'язково** звіряють із документацією завантаженого датасету і перевіряють емпірично через `victim_packet_rate` (задача 11, крок 3). Зсув часового поясу не вгадуємо: він вимірюється.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_labels.py`:
+
+```python
+"""Розмітка вікон за інтервалами атак і допоміжна перевірка зсуву часу."""
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+
+from specad.ipaddr import ip_to_int
+from specad.labels import (
+    CICIDS2017,
+    AttackInterval,
+    label_windows,
+    victim_packet_rate,
+    victims_of,
+)
+
+DT = 30.0
+VICTIM = "192.168.10.50"
+
+
+def ts_of(local: str, offset_hours: float) -> float:
+    """Unix-час локального рядка 'YYYY-MM-DD HH:MM' при заданому зсуві."""
+    return datetime.fromisoformat(local).replace(
+        tzinfo=timezone(timedelta(hours=offset_hours))
+    ).timestamp()
+
+
+def windows_around(local_start: str, offset_hours: float, n: int = 10) -> pd.DataFrame:
+    base = ts_of(local_start, offset_hours)
+    return pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+        }
+    )
+
+
+def test_windows_inside_the_interval_are_labelled():
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:02", VICTIM),)
+    windows = windows_around("2017-07-05 09:59", -3.0)  # 10 вікон по 30 с
+    labels = label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0)
+    # вікна 2..5 починаються з 10:00:00, 10:00:30, 10:01:00, 10:01:30
+    assert labels.tolist() == [0, 0, 1, 1, 1, 1, 0, 0, 0, 0]
+    assert labels.dtype == np.int8
+
+
+def test_window_touching_the_interval_start_is_not_labelled():
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:01", VICTIM),)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.array([0, 1], dtype=np.int32),
+            "win_start_ts": [ts_of("2017-07-05 09:59:30", -3.0), ts_of("2017-07-05 10:00", -3.0)],
+        }
+    )
+    labels = label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0)
+    assert labels.tolist() == [0, 1]
+
+
+def test_wrong_timezone_offset_shifts_the_labels_away():
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:02", VICTIM),)
+    windows = windows_around("2017-07-05 09:59", -3.0)
+    assert label_windows(windows, intervals, dt=DT, tz_offset_hours=0.0).sum() == 0
+
+
+def test_known_dataset_days_are_declared():
+    assert set(CICIDS2017) == {"wednesday", "friday"}
+    assert all(iv.victim == VICTIM for day in CICIDS2017.values() for iv in day)
+    assert victims_of(CICIDS2017["friday"]) == (ip_to_int(VICTIM),)
+
+
+def test_victim_packet_rate_sums_packets_touching_the_victim():
+    v = ip_to_int(VICTIM)
+    other = ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": np.array([0, 0, 1], dtype=np.int32),
+            "ip_a": np.array([min(v, other), 1, min(v, other)], dtype=np.uint32),
+            "ip_b": np.array([max(v, other), 2, max(v, other)], dtype=np.uint32),
+            "packets": np.array([10, 7, 3], dtype=np.int32),
+        }
+    )
+    rate = victim_packet_rate(edges, VICTIM)
+    assert rate.loc[0] == 10 and rate.loc[1] == 3
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_labels.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.labels'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/labels.py`**
+
+```python
+"""Інтервали атак CIC-IDS2017 і розмітка вікон.
+
+Час в описі датасету локальний для місця захоплення, а у PCAP — unix-час, тому зсув
+задається явно параметром tz_offset_hours. Його не вгадують: вимірюють за графіком
+victim_packet_rate (див. notebooks/01-data-check.ipynb і задачу 11).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+
+from .ipaddr import ip_to_int
+
+
+@dataclass(frozen=True)
+class AttackInterval:
+    """Інтервал атаки в локальному часі датасету."""
+
+    name: str
+    start: str
+    end: str
+    victim: str
+
+
+CICIDS2017: dict[str, tuple[AttackInterval, ...]] = {
+    "wednesday": (
+        AttackInterval("Slowloris", "2017-07-05 09:47", "2017-07-05 10:10", "192.168.10.50"),
+        AttackInterval("Slowhttptest", "2017-07-05 10:14", "2017-07-05 10:35", "192.168.10.50"),
+        AttackInterval("Hulk", "2017-07-05 10:43", "2017-07-05 11:00", "192.168.10.50"),
+        AttackInterval("GoldenEye", "2017-07-05 11:10", "2017-07-05 11:23", "192.168.10.50"),
+    ),
+    "friday": (
+        AttackInterval("DDoS LOIC", "2017-07-07 15:56", "2017-07-07 16:16", "192.168.10.50"),
+    ),
+}
+"""Початкові значення з опису датасету — підлягають звірці з документацією та перевірці."""
+
+
+def _to_unix(local: str, tz_offset_hours: float) -> float:
+    return (
+        datetime.fromisoformat(local)
+        .replace(tzinfo=timezone(timedelta(hours=tz_offset_hours)))
+        .timestamp()
+    )
+
+
+def label_windows(
+    windows: pd.DataFrame,
+    intervals: tuple[AttackInterval, ...],
+    dt: float,
+    tz_offset_hours: float,
+) -> np.ndarray:
+    """1 для вікон, що перетинаються з будь-яким інтервалом атаки, інакше 0.
+
+    Вікно [w, w+dt) вважається атакованим, якщо воно перетинається з [start, end).
+    """
+    labels = np.zeros(len(windows), dtype=np.int8)
+    w_start = windows["win_start_ts"].to_numpy(dtype=np.float64)
+    for iv in intervals:
+        s = _to_unix(iv.start, tz_offset_hours)
+        e = _to_unix(iv.end, tz_offset_hours)
+        labels[(w_start < e) & (w_start + dt > s)] = 1
+    return labels
+
+
+def victims_of(intervals: tuple[AttackInterval, ...]) -> tuple[int, ...]:
+    """Унікальні IP жертв (uint32) у порядку першої появи."""
+    out: list[int] = []
+    for iv in intervals:
+        ip = ip_to_int(iv.victim)
+        if ip not in out:
+            out.append(ip)
+    return tuple(out)
+
+
+def victim_packet_rate(edges: pd.DataFrame, victim_ip: str) -> pd.Series:
+    """Пакети за вікно на ребрах, один із кінців яких — жертва.
+
+    Потрібно для перевірки зсуву часу: пік цього ряду має накладатися на
+    задекларований інтервал атаки.
+    """
+    v = ip_to_int(victim_ip)
+    mask = (edges["ip_a"] == v) | (edges["ip_b"] == v)
+    return edges.loc[mask].groupby("window_id")["packets"].sum()
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_labels.py -q
+```
+
+Очікується: `5 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/labels.py tests/test_labels.py
+git commit -m "Додано розмітку вікон за інтервалами атак CIC-IDS2017" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 7: Детектори без учителя та вибір порога
+
+**Файли:**
+- Створити: `src/specad/detectors.py`
+- Тест: `tests/test_detectors.py`
+
+**Інтерфейси:**
+- Споживає: `FEATURE_NAMES` із задачі 2.
+- Віддає: `SPECTRAL_COLUMNS`, `VOLUME_COLUMNS`, `ENTROPY_COLUMNS`, `ewma(x, alpha) -> np.ndarray`, `RobustZDetector(alpha=0.3)` з `.fit(X)/.score(X)`, `IForestDetector(n_estimators=200, random_state=0)` з `.fit(X)/.score(X)`, `choose_threshold(scores, fpr_target=0.01) -> float`, `alarms(scores, threshold) -> np.ndarray[bool]`, `time_split(n, train_frac=0.6, val_frac=0.2) -> tuple[slice, slice, slice]`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_detectors.py`:
+
+```python
+"""Детектори без учителя: робастний z-score з EWMA та Isolation Forest."""
+import numpy as np
+
+from specad.detectors import (
+    ENTROPY_COLUMNS,
+    SPECTRAL_COLUMNS,
+    VOLUME_COLUMNS,
+    IForestDetector,
+    RobustZDetector,
+    alarms,
+    choose_threshold,
+    ewma,
+    time_split,
+)
+
+
+def normal_matrix(n: int = 400, seed: int = 0) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return np.column_stack([rng.normal(10.0, 1.0, n), rng.normal(0.5, 0.05, n)])
+
+
+def test_column_sets_match_the_specification():
+    assert SPECTRAL_COLUMNS == ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+    assert VOLUME_COLUMNS == ("packets", "bytes")
+    assert ENTROPY_COLUMNS == ("entropy_src", "entropy_dst")
+
+
+def test_ewma_smooths_a_single_spike():
+    x = np.array([0.0, 0.0, 10.0, 0.0, 0.0])
+    out = ewma(x, alpha=0.3)
+    assert np.isclose(out[2], 3.0)
+    assert np.isclose(out[3], 0.3 * 0.0 + 0.7 * 3.0)
+    assert out[0] == 0.0
+
+
+def test_robust_z_scores_are_small_on_normal_data_and_large_on_a_spike():
+    X = normal_matrix()
+    det = RobustZDetector().fit(X)
+    assert np.median(det.score(X)) < 1.5
+    spiked = X.copy()
+    spiked[100, 0] = 60.0
+    assert det.score(spiked)[100] > 10.0
+
+
+def test_robust_z_survives_a_constant_feature():
+    X = np.column_stack([np.ones(50), np.arange(50.0)])
+    det = RobustZDetector().fit(X)
+    scores = det.score(X)
+    assert np.all(np.isfinite(scores))
+
+
+def test_threshold_gives_the_requested_false_positive_rate():
+    scores = np.linspace(0.0, 1.0, 1000)
+    thr = choose_threshold(scores, fpr_target=0.01)
+    assert 0.005 <= alarms(scores, thr).mean() <= 0.015
+
+
+def test_iforest_ranks_an_outlier_above_normal_windows():
+    X = normal_matrix()
+    det = IForestDetector().fit(X)
+    outlier = np.array([[60.0, 3.0]])
+    assert det.score(outlier)[0] > np.quantile(det.score(X), 0.99)
+
+
+def test_iforest_is_deterministic():
+    X = normal_matrix()
+    a = IForestDetector(random_state=0).fit(X).score(X)
+    b = IForestDetector(random_state=0).fit(X).score(X)
+    assert np.allclose(a, b)
+
+
+def test_time_split_is_60_20_20_and_ordered():
+    train, val, test = time_split(100)
+    assert (train.start, train.stop) == (0, 60)
+    assert (val.start, val.stop) == (60, 80)
+    assert (test.start, test.stop) == (80, 100)
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_detectors.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.detectors'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/detectors.py`**
+
+```python
+"""Детектори аномалій без учителя та вибір порога за цільовим FPR.
+
+Базові неспектральні методи (B1 за обсягом, B2 за ентропіями) — це той самий
+RobustZDetector, навчений на інших колонках: так порівняння чесне, бо процедура
+порогування однакова для всіх.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from sklearn.ensemble import IsolationForest
+
+MAD_SCALE = 1.4826
+"""Множник, що робить MAD незсуненою оцінкою σ для нормального розподілу."""
+
+SPECTRAL_COLUMNS = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+VOLUME_COLUMNS = ("packets", "bytes")
+ENTROPY_COLUMNS = ("entropy_src", "entropy_dst")
+
+
+def ewma(x: np.ndarray, alpha: float) -> np.ndarray:
+    """Експоненційне згладжування: s_t = α·x_t + (1−α)·s_{t−1}, s_0 = x_0."""
+    x = np.asarray(x, dtype=np.float64)
+    out = np.empty_like(x)
+    if x.size == 0:
+        return out
+    acc = float(x[0])
+    for i, value in enumerate(x):
+        acc = alpha * float(value) + (1.0 - alpha) * acc
+        out[i] = acc
+    return out
+
+
+@dataclass
+class RobustZDetector:
+    """D1: score = EWMA(max_j |z_j|), z — робастний z-score ознаки."""
+
+    alpha: float = 0.3
+    center_: np.ndarray | None = field(default=None, init=False)
+    scale_: np.ndarray | None = field(default=None, init=False)
+
+    def fit(self, X: np.ndarray) -> "RobustZDetector":
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = np.median(X, axis=0)
+        mad = np.median(np.abs(X - self.center_), axis=0) * MAD_SCALE
+        self.scale_ = np.where(mad > 0, mad, 1.0)
+        return self
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        if self.center_ is None:
+            raise RuntimeError("детектор не навчений: спершу викличте fit")
+        z = np.abs((np.asarray(X, dtype=np.float64) - self.center_) / self.scale_)
+        return ewma(z.max(axis=1), self.alpha)
+
+
+@dataclass
+class IForestDetector:
+    """D2: Isolation Forest на стандартизованих ознаках; score = −score_samples."""
+
+    n_estimators: int = 200
+    random_state: int = 0
+    model_: IsolationForest | None = field(default=None, init=False)
+    center_: np.ndarray | None = field(default=None, init=False)
+    scale_: np.ndarray | None = field(default=None, init=False)
+
+    def fit(self, X: np.ndarray) -> "IForestDetector":
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = X.mean(axis=0)
+        std = X.std(axis=0)
+        self.scale_ = np.where(std > 0, std, 1.0)
+        self.model_ = IsolationForest(
+            n_estimators=self.n_estimators, random_state=self.random_state
+        ).fit((X - self.center_) / self.scale_)
+        return self
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        if self.model_ is None:
+            raise RuntimeError("детектор не навчений: спершу викличте fit")
+        Xs = (np.asarray(X, dtype=np.float64) - self.center_) / self.scale_
+        return -self.model_.score_samples(Xs)
+
+
+def choose_threshold(scores: np.ndarray, fpr_target: float = 0.01) -> float:
+    """Поріг як квантиль (1 − fpr_target) оцінок на нормальних валідаційних вікнах."""
+    return float(np.quantile(np.asarray(scores, dtype=np.float64), 1.0 - fpr_target))
+
+
+def alarms(scores: np.ndarray, threshold: float) -> np.ndarray:
+    """Булева маска тривог."""
+    return np.asarray(scores, dtype=np.float64) > threshold
+
+
+def time_split(
+    n: int, train_frac: float = 0.6, val_frac: float = 0.2
+) -> tuple[slice, slice, slice]:
+    """Розбиття за часом на навчання / валідацію (поріг) / тест без перемішування."""
+    n_train = int(n * train_frac)
+    n_val = int(n * val_frac)
+    return slice(0, n_train), slice(n_train, n_train + n_val), slice(n_train + n_val, n)
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_detectors.py -q
+```
+
+Очікується: `8 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/detectors.py tests/test_detectors.py
+git commit -m "Додано детектори без учителя та вибір порога за FPR" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 8: Метрики якості виявлення
+
+**Файли:**
+- Створити: `src/specad/evaluate.py`
+- Тест: `tests/test_evaluate.py`
+
+**Інтерфейси:**
+- Споживає: нічого з попередніх задач.
+- Віддає: `episodes(y_true) -> list[tuple[int, int]]`, `window_metrics(y_true, y_pred, scores) -> dict`, `detection_delay(y_true, y_pred) -> dict`, `localization_accuracy(victim_true, top1, top3, mask) -> dict`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_evaluate.py`:
+
+```python
+"""Метрики рівня вікон, затримка виявлення та точність локалізації."""
+import numpy as np
+
+from specad.evaluate import detection_delay, episodes, localization_accuracy, window_metrics
+
+
+def test_episodes_finds_contiguous_attack_runs():
+    y = np.array([0, 1, 1, 0, 0, 1, 0, 1, 1, 1])
+    assert episodes(y) == [(1, 2), (5, 5), (7, 9)]
+    assert episodes(np.zeros(5, dtype=int)) == []
+
+
+def test_window_metrics_on_a_handmade_case():
+    y_true = np.array([0, 0, 1, 1, 0, 0])
+    y_pred = np.array([0, 1, 1, 0, 0, 0])
+    scores = np.array([0.1, 0.8, 0.9, 0.4, 0.2, 0.1])
+    m = window_metrics(y_true, y_pred, scores)
+    assert m["tp"] == 1 and m["fp"] == 1 and m["fn"] == 1 and m["tn"] == 3
+    assert np.isclose(m["precision"], 0.5)
+    assert np.isclose(m["recall"], 0.5)
+    assert np.isclose(m["f1"], 0.5)
+    assert np.isclose(m["fpr"], 0.25)
+    assert 0.0 <= m["roc_auc"] <= 1.0 and 0.0 <= m["pr_auc"] <= 1.0
+
+
+def test_window_metrics_without_positives_returns_nan_aucs():
+    y_true = np.zeros(5, dtype=int)
+    m = window_metrics(y_true, np.zeros(5, dtype=int), np.linspace(0, 1, 5))
+    assert np.isnan(m["roc_auc"]) and np.isnan(m["pr_auc"])
+    assert m["precision"] == 0.0 and m["recall"] == 0.0
+
+
+def test_detection_delay_counts_windows_from_episode_start():
+    y_true = np.array([0, 1, 1, 1, 0, 1, 1, 0])
+    y_pred = np.array([0, 0, 1, 0, 0, 0, 0, 0])  # перший епізод — із затримкою 1, другий пропущено
+    d = detection_delay(y_true, y_pred)
+    assert d["total_episodes"] == 2
+    assert d["detected_episodes"] == 1
+    assert np.isclose(d["mean_delay_windows"], 1.0)
+
+
+def test_detection_delay_when_nothing_is_detected():
+    d = detection_delay(np.array([0, 1, 1]), np.zeros(3, dtype=int))
+    assert d["detected_episodes"] == 0 and np.isnan(d["mean_delay_windows"])
+
+
+def test_localization_accuracy_uses_only_masked_windows():
+    victim_true = np.array([7, 7, 7, 7], dtype=np.uint32)
+    top1 = np.array([7, 9, 7, 9], dtype=np.uint32)
+    top3 = [[7, 1, 2], [9, 7, 2], [7, 3, 4], [9, 1, 2]]
+    mask = np.array([True, True, True, False])
+    acc = localization_accuracy(victim_true, top1, top3, mask)
+    assert acc["n_windows"] == 3
+    assert np.isclose(acc["top1_accuracy"], 2 / 3)
+    assert np.isclose(acc["top3_accuracy"], 1.0)
+
+
+def test_localization_accuracy_with_empty_mask():
+    acc = localization_accuracy(
+        np.array([7], dtype=np.uint32), np.array([7], dtype=np.uint32), [[7]], np.array([False])
+    )
+    assert acc["n_windows"] == 0 and np.isnan(acc["top1_accuracy"])
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_evaluate.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.evaluate'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/evaluate.py`**
+
+```python
+"""Метрики виявлення на рівні вікон.
+
+Затримка вважається всередині епізоду: якщо тривога не пролунала до кінця епізоду,
+епізод вважається пропущеним і в середню затримку не входить (кількість пропущених
+видно з detected_episodes проти total_episodes).
+"""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import numpy as np
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+
+def episodes(y_true: np.ndarray) -> list[tuple[int, int]]:
+    """Межі [start, end] суміжних ділянок, де y_true == 1."""
+    idx = np.flatnonzero(np.asarray(y_true))
+    if idx.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(idx) > 1)
+    starts = np.concatenate([idx[:1], idx[breaks + 1]])
+    ends = np.concatenate([idx[breaks], idx[-1:]])
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def window_metrics(y_true: np.ndarray, y_pred: np.ndarray, scores: np.ndarray) -> dict:
+    """precision, recall, f1, fpr, ROC-AUC, PR-AUC і таблиця помилок на рівні вікон."""
+    y_true = np.asarray(y_true).astype(int)
+    y_pred = np.asarray(y_pred).astype(int)
+    tp = int(np.sum((y_pred == 1) & (y_true == 1)))
+    fp = int(np.sum((y_pred == 1) & (y_true == 0)))
+    fn = int(np.sum((y_pred == 0) & (y_true == 1)))
+    tn = int(np.sum((y_pred == 0) & (y_true == 0)))
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    fpr = fp / (fp + tn) if fp + tn else 0.0
+    both_classes = y_true.min() != y_true.max()
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "fpr": fpr,
+        "roc_auc": float(roc_auc_score(y_true, scores)) if both_classes else float("nan"),
+        "pr_auc": float(average_precision_score(y_true, scores)) if both_classes else float("nan"),
+    }
+
+
+def detection_delay(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    """Середня затримка виявлення у вікнах по епізодах атак."""
+    y_pred = np.asarray(y_pred).astype(int)
+    eps = episodes(y_true)
+    delays: list[int] = []
+    for start, end in eps:
+        hit = np.flatnonzero(y_pred[start : end + 1] == 1)
+        if hit.size:
+            delays.append(int(hit[0]))
+    return {
+        "total_episodes": len(eps),
+        "detected_episodes": len(delays),
+        "mean_delay_windows": float(np.mean(delays)) if delays else float("nan"),
+    }
+
+
+def localization_accuracy(
+    victim_true: np.ndarray,
+    top1: np.ndarray,
+    top3: Sequence[Sequence[int]],
+    mask: np.ndarray,
+) -> dict:
+    """Частка вікон (серед відібраних маскою), де жертва в top-1 і в top-3."""
+    mask = np.asarray(mask, dtype=bool)
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return {"n_windows": 0, "top1_accuracy": float("nan"), "top3_accuracy": float("nan")}
+    victim_true = np.asarray(victim_true)
+    top1 = np.asarray(top1)
+    hits1 = sum(int(top1[i]) == int(victim_true[i]) for i in idx)
+    hits3 = sum(int(victim_true[i]) in [int(x) for x in top3[i]] for i in idx)
+    return {
+        "n_windows": int(idx.size),
+        "top1_accuracy": hits1 / idx.size,
+        "top3_accuracy": hits3 / idx.size,
+    }
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_evaluate.py -q
+```
+
+Очікується: `7 passed`.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/evaluate.py tests/test_evaluate.py
+git commit -m "Додано метрики виявлення, затримку та точність локалізації" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 9: Етап 2 — таблиця ознак вікон
+
+**Файли:**
+- Створити: `src/specad/pipeline.py`
+- Створити: `scripts/compute_features.py`
+- Тест: `tests/test_pipeline.py`
+
+**Інтерфейси:**
+- Споживає: `window_features` (задача 2), `InjectionConfig`/`config_for`/`inject`/`choose_start_windows` (задача 5), `label_windows`/`CICIDS2017` (задача 6).
+- Віддає: `median_window_packets(windows) -> float`, `inject_many(edges, windows, cfg, positions) -> tuple[pd.DataFrame, np.ndarray]`, `compute_feature_table(edges, windows, weight="log", labels=None, meta=None) -> pd.DataFrame`, CLI `scripts/compute_features.py`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_pipeline.py`:
+
+```python
+"""Етап 2: агрегати ребер (+ інжекція) → таблиця ознак вікон."""
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from specad.features import FEATURE_NAMES
+from specad.injection import config_for
+from specad.ipaddr import ip_to_int
+from specad.pipeline import compute_feature_table, inject_many, median_window_packets
+
+VICTIM = ip_to_int("192.168.10.50")
+
+
+def background(n_windows: int = 12) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Фон: у кожному вікні три ребра по 100 пакетів між чотирма адресами."""
+    pairs = [("10.0.0.1", "10.0.0.2"), ("10.0.0.1", "192.168.10.50"), ("10.0.0.2", "10.0.0.3")]
+    rows = []
+    for wid in range(n_windows):
+        for a, b in pairs:
+            ia, ib = sorted((ip_to_int(a), ip_to_int(b)))
+            rows.append((wid, 1000.0 + 30.0 * wid, ia, ib, 100, 60000))
+    edges = pd.DataFrame(rows, columns=["window_id", "win_start_ts", "ip_a", "ip_b", "packets", "bytes"]).astype(
+        {"window_id": "int32", "ip_a": "uint32", "ip_b": "uint32", "packets": "int32", "bytes": "int64"}
+    )
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n_windows, dtype=np.int32),
+            "win_start_ts": 1000.0 + 30.0 * np.arange(n_windows),
+            "packets": np.full(n_windows, 300, dtype=np.int64),
+            "bytes": np.full(n_windows, 180000, dtype=np.int64),
+            "n_nodes": np.full(n_windows, 4, dtype=np.int32),
+            "n_edges": np.full(n_windows, 3, dtype=np.int32),
+            "entropy_src": np.full(n_windows, 1.5),
+            "entropy_dst": np.full(n_windows, 1.5),
+            "late_packets": np.zeros(n_windows, dtype=np.int32),
+        }
+    )
+    return edges, windows
+
+
+def test_median_window_packets_ignores_empty_windows():
+    _, windows = background(4)
+    windows.loc[0, "packets"] = 0
+    assert median_window_packets(windows) == 300.0
+
+
+def test_feature_table_has_one_row_per_window_with_all_columns():
+    edges, windows = background()
+    table = compute_feature_table(edges, windows, weight="log")
+    assert len(table) == len(windows)
+    for name in (*FEATURE_NAMES, "window_id", "win_start_ts", "packets", "entropy_src", "label", "weight"):
+        assert name in table.columns
+    assert table["label"].tolist() == [0] * len(windows)
+
+
+def test_injection_raises_lambda1_in_injected_windows_only():
+    edges, windows = background()
+    cfg = config_for("S1", n_bots=300, victim=VICTIM)
+    injected_edges, labels = inject_many(edges, windows, cfg, positions=[4])
+    table = compute_feature_table(injected_edges, windows, labels=labels)
+    assert labels.tolist() == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    attacked = table.loc[table["label"] == 1, "lambda1_bin"].to_numpy()
+    clean = table.loc[table["label"] == 0, "lambda1_bin"].to_numpy()
+    assert attacked.size == 1
+    assert attacked[0] > 5 * clean.max()
+    assert table.loc[table["label"] == 1, "victim_top1"].iloc[0] == VICTIM
+
+
+def test_injection_into_several_positions_uses_different_botnets():
+    edges, windows = background()
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    injected_edges, labels = inject_many(edges, windows, cfg, positions=[2, 7])
+    assert labels.sum() == 2
+    bots_first = set(injected_edges[injected_edges["window_id"] == 2]["ip_a"]) | set(
+        injected_edges[injected_edges["window_id"] == 2]["ip_b"]
+    )
+    bots_second = set(injected_edges[injected_edges["window_id"] == 7]["ip_a"]) | set(
+        injected_edges[injected_edges["window_id"] == 7]["ip_b"]
+    )
+    assert bots_first != bots_second
+
+
+def test_empty_window_produces_zero_features():
+    edges, windows = background(3)
+    edges = edges[edges["window_id"] != 1]
+    table = compute_feature_table(edges, windows)
+    assert table.loc[1, "lambda1_bin"] == 0.0 and table.loc[1, "n_nodes"] == 0
+
+
+def test_cli_writes_feature_parquet(tmp_path):
+    edges, windows = background()
+    edges_path = tmp_path / "edges.parquet"
+    windows_path = tmp_path / "windows.parquet"
+    out_path = tmp_path / "features.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--out", str(out_path),
+        "--weight", "log",
+        "--inject", "S1",
+        "--n-bots", "200",
+        "--victim", "192.168.10.50",
+        "--positions", "3",
+        "--seed", "0",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_parquet(out_path)
+    assert len(table) == len(windows)
+    assert table["label"].sum() == 3
+    assert table["scenario"].iloc[0] == "S1" and table["n_bots"].iloc[0] == 200
+    assert table.loc[table["label"] == 1, "lambda1_bin"].min() > table.loc[table["label"] == 0, "lambda1_bin"].max()
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_pipeline.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.pipeline'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/pipeline.py`**
+
+```python
+"""Етап 2: агрегати ребер (+ синтетична інжекція) → таблиця ознак вікон.
+
+Виділено в окрему функцію, бо потрібне і CLI етапу 2, і експериментам E1/E3, які
+перебирають конфігурації в пам'яті без проміжних файлів.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Iterable, Sequence
+
+import numpy as np
+import pandas as pd
+
+from .features import window_features
+from .injection import InjectionConfig, inject
+
+
+def median_window_packets(windows: pd.DataFrame) -> float:
+    """Медіана пакетів на непорожнє вікно — масштаб для volume_ratio інжекції."""
+    nonempty = windows.loc[windows["packets"] > 0, "packets"]
+    return float(nonempty.median()) if len(nonempty) else 0.0
+
+
+def inject_many(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Інжекція в кілька початкових вікон.
+
+    Кожна позиція отримує свій seed (cfg.seed + номер позиції), тому ботнети в різних
+    атаках різні, але все лишається відтворюваним.
+    """
+    median_packets = median_window_packets(windows)
+    out = edges
+    labels = np.zeros(len(windows), dtype=np.int8)
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    for i, start in enumerate(positions):
+        out = inject(out, replace(cfg, seed=cfg.seed + i), int(start), median_packets)
+        for offset in range(cfg.duration):
+            row = id_to_row.get(int(start) + offset)
+            if row is not None:
+                labels[row] = 1
+    return out, labels
+
+
+def compute_feature_table(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    weight: str = "log",
+    labels: np.ndarray | None = None,
+    meta: dict | None = None,
+) -> pd.DataFrame:
+    """Один рядок на вікно: спектральні ознаки, контекст, розмітка, метадані прогону.
+
+    n_nodes / n_edges беруться з ребер (саме їх бачить граф), а не з підсумків вікна.
+    """
+    empty = edges.iloc[0:0]
+    groups = {int(key): group for key, group in edges.groupby("window_id")}
+    rows: list[dict] = []
+    for i, w in enumerate(windows.itertuples(index=False)):
+        wid = int(w.window_id)
+        feats = window_features(groups.get(wid, empty), weight=weight)
+        row = {
+            "window_id": wid,
+            "win_start_ts": float(w.win_start_ts),
+            **feats,
+            "packets": int(w.packets),
+            "bytes": int(w.bytes),
+            "entropy_src": float(w.entropy_src),
+            "entropy_dst": float(w.entropy_dst),
+            "label": int(labels[i]) if labels is not None else 0,
+            "weight": weight,
+        }
+        if meta:
+            row.update(meta)
+        rows.append(row)
+    return pd.DataFrame(rows)
+```
+
+- [ ] **Крок 4: Реалізувати `scripts/compute_features.py`**
+
+```python
+#!/usr/bin/env python3
+"""Етап 2: агрегати ребер (+ інжекція, + розмітка) → таблиця ознак вікон.
+
+Приклади:
+    # чистий нормальний день
+    .venv/bin/python scripts/compute_features.py \
+        --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet \
+        --out results/features/monday_clean.parquet
+
+    # день з реальними атаками
+    .venv/bin/python scripts/compute_features.py \
+        --edges data/edges/friday_w30.parquet --windows data/windows/friday_w30.parquet \
+        --out results/features/friday_real.parquet --day friday --tz-offset -3 --dt 30
+
+    # нормальний день із синтетичним DDoS
+    .venv/bin/python scripts/compute_features.py \
+        --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet \
+        --out results/features/monday_S1_500.parquet \
+        --inject S1 --n-bots 500 --victim 192.168.10.50 --positions 20
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from specad.injection import choose_start_windows, config_for  # noqa: E402
+from specad.ipaddr import ip_to_int  # noqa: E402
+from specad.labels import CICIDS2017, label_windows  # noqa: E402
+from specad.pipeline import compute_feature_table, inject_many  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="агрегати ребер → ознаки вікон")
+    ap.add_argument("--edges", required=True)
+    ap.add_argument("--windows", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
+    ap.add_argument("--day", default="", help="monday / wednesday / friday; для реальної розмітки")
+    ap.add_argument("--tz-offset", type=float, default=-3.0, help="зсув локального часу датасету")
+    ap.add_argument("--dt", type=float, default=30.0)
+    ap.add_argument("--inject", default="", choices=["", "S1", "S2", "S3", "S4"])
+    ap.add_argument("--n-bots", type=int, default=0)
+    ap.add_argument("--volume-ratio", type=float, default=0.0, help="0 — типове значення сценарію")
+    ap.add_argument("--duration", type=int, default=1)
+    ap.add_argument("--positions", type=int, default=20, help="скільки вікон атакувати")
+    ap.add_argument("--victim", default="192.168.10.50")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    edges = pd.read_parquet(args.edges)
+    windows = pd.read_parquet(args.windows)
+    labels = None
+    meta = {"scenario": "", "n_bots": 0, "volume_ratio": 0.0}
+
+    if args.inject:
+        overrides = {"duration": args.duration, "seed": args.seed}
+        if args.volume_ratio:
+            overrides["volume_ratio"] = args.volume_ratio
+        cfg = config_for(args.inject, n_bots=args.n_bots, victim=ip_to_int(args.victim), **overrides)
+        positions = choose_start_windows(windows, args.positions, cfg.duration, args.seed)
+        edges, labels = inject_many(edges, windows, cfg, positions)
+        meta = {"scenario": cfg.scenario, "n_bots": cfg.n_bots, "volume_ratio": cfg.volume_ratio}
+    elif args.day in CICIDS2017:
+        labels = label_windows(windows, CICIDS2017[args.day], args.dt, args.tz_offset)
+        meta = {"scenario": f"real:{args.day}", "n_bots": 0, "volume_ratio": 0.0}
+
+    table = compute_feature_table(edges, windows, weight=args.weight, labels=labels, meta=meta)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    table.to_parquet(out, index=False)
+    print(f"готово: {len(table)} вікон, атакованих {int(table['label'].sum())} → {out}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Крок 5: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_pipeline.py -q
+```
+
+Очікується: `6 passed`.
+
+- [ ] **Крок 6: Коміт**
+
+```bash
+git add src/specad/pipeline.py scripts/compute_features.py tests/test_pipeline.py
+git commit -m "Додано етап 2: таблиця ознак вікон і CLI" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 10: Експерименти як функції
+
+**Файли:**
+- Створити: `src/specad/experiments.py`
+- Тест: `tests/test_experiments.py`
+
+**Інтерфейси:**
+- Споживає: детектори й пороги (задача 7), метрики (задача 8), `compute_feature_table`/`inject_many` (задача 9), `config_for`/`choose_start_windows` (задача 5).
+- Віддає: `DetectorSpec(name, columns, kind)`, `DETECTOR_SPECS`, `build_detector(spec)`, `calibrate(normal_features, spec, fpr_target=0.01)`, `evaluate_on(features, spec, detector, threshold) -> dict`, `detectability_threshold(normal_lambda1, victim_degree, k=3.0) -> float`, `sensitivity_table(...) -> pd.DataFrame`, `leave_one_out_specs(spec) -> list[DetectorSpec]`, `cost_table(edges, weight="log") -> pd.DataFrame`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_experiments.py`:
+
+```python
+"""Експериментальні функції: калібрування, оцінювання, чутливість, вартість."""
+import numpy as np
+import pandas as pd
+
+from specad.detectors import SPECTRAL_COLUMNS, VOLUME_COLUMNS
+from specad.experiments import (
+    DETECTOR_SPECS,
+    DetectorSpec,
+    calibrate,
+    cost_table,
+    detectability_threshold,
+    evaluate_on,
+    leave_one_out_specs,
+    sensitivity_table,
+)
+from specad.ipaddr import ip_to_int
+from tests.test_pipeline import background
+
+VICTIM = ip_to_int("192.168.10.50")
+
+
+def normal_features(n: int = 200, seed: int = 0) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "window_id": np.arange(n),
+            "lambda1_bin": rng.normal(3.0, 0.2, n),
+            "lambda1_w": rng.normal(6.0, 0.3, n),
+            "gap_bin": rng.normal(1.0, 0.1, n),
+            "ipr_v1": rng.normal(0.3, 0.02, n),
+            "lambda2_lsym": rng.normal(0.8, 0.05, n),
+            "packets": rng.normal(1000.0, 50.0, n),
+            "bytes": rng.normal(600000.0, 30000.0, n),
+            "entropy_src": rng.normal(5.0, 0.2, n),
+            "entropy_dst": rng.normal(5.0, 0.2, n),
+            "label": np.zeros(n, dtype=np.int8),
+        }
+    )
+
+
+def test_detector_specs_cover_d1_d2_b1_b2():
+    names = [s.name for s in DETECTOR_SPECS]
+    assert names == ["D1", "D2", "B1", "B2"]
+    assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["D1"] == SPECTRAL_COLUMNS
+    assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["B1"] == VOLUME_COLUMNS
+
+
+def test_calibrated_detector_keeps_fpr_near_target_on_clean_data():
+    features = normal_features(600)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec, fpr_target=0.01)
+    metrics = evaluate_on(features, spec, det, thr)
+    assert metrics["fpr"] <= 0.05
+    assert metrics["detector"] == "D1"
+    assert metrics["total_episodes"] == 0
+
+
+def test_evaluate_on_detects_an_obvious_spike():
+    features = normal_features(400)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec)
+    attacked = features.copy()
+    attacked.loc[350:352, "lambda1_bin"] = 40.0
+    attacked.loc[350:352, "label"] = 1
+    metrics = evaluate_on(attacked, spec, det, thr)
+    assert metrics["recall"] >= 2 / 3
+    assert metrics["detected_episodes"] == 1
+
+
+def test_detectability_threshold_matches_the_formula():
+    constant = np.full(100, 5.0)
+    # σ̂ = 0 → N* = 5² − d_v
+    assert np.isclose(detectability_threshold(constant, victim_degree=0.0), 25.0)
+    assert np.isclose(detectability_threshold(constant, victim_degree=10.0), 15.0)
+    assert detectability_threshold(constant, victim_degree=100.0) == 0.0
+
+
+def test_leave_one_out_specs_drop_exactly_one_feature_each():
+    spec = DetectorSpec("D1", SPECTRAL_COLUMNS, "robust_z")
+    subsets = leave_one_out_specs(spec)
+    assert len(subsets) == len(SPECTRAL_COLUMNS)
+    assert all(len(s.columns) == len(SPECTRAL_COLUMNS) - 1 for s in subsets)
+    assert {s.name for s in subsets} == {f"D1-{c}" for c in SPECTRAL_COLUMNS}
+
+
+def test_sensitivity_table_has_a_row_per_scenario_bots_and_detector():
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S1", "S2"),
+        n_bots_grid=(10, 100),
+        victim=VICTIM,
+        n_positions=3,
+        weight="log",
+    )
+    assert len(table) == 2 * 2 * len(DETECTOR_SPECS)
+    assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr", "n_star"}
+    strong = table[(table["scenario"] == "S1") & (table["n_bots"] == 100) & (table["detector"] == "D1")]
+    assert strong["recall"].iloc[0] == 1.0
+
+
+def test_cost_table_measures_per_window_time():
+    edges, _ = background(5)
+    table = cost_table(edges, weight="log")
+    assert len(table) == 5
+    assert set(table.columns) == {"window_id", "n_nodes", "n_edges", "seconds"}
+    assert (table["seconds"] > 0).all()
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_experiments.py -q
+```
+
+Очікується: `ModuleNotFoundError: No module named 'specad.experiments'`.
+
+- [ ] **Крок 3: Реалізувати `src/specad/experiments.py`**
+
+```python
+"""Експерименти E1–E4 як функції над таблицями ознак.
+
+Калібрування завжди відбувається на нормальних вікнах: детектор навчається на
+train-частині, поріг береться з val-частини (див. detectors.time_split). Оцінювання —
+на окремій таблиці ознак (з інжекцією або з реальними атаками).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Sequence
+
+import numpy as np
+import pandas as pd
+
+from .detectors import (
+    ENTROPY_COLUMNS,
+    MAD_SCALE,
+    SPECTRAL_COLUMNS,
+    VOLUME_COLUMNS,
+    IForestDetector,
+    RobustZDetector,
+    alarms,
+    choose_threshold,
+    time_split,
+)
+from .evaluate import detection_delay, window_metrics
+from .features import window_features
+from .injection import config_for
+from .pipeline import compute_feature_table, inject_many
+
+
+@dataclass(frozen=True)
+class DetectorSpec:
+    """Детектор = набір колонок + вид моделі."""
+
+    name: str
+    columns: tuple[str, ...]
+    kind: str  # "robust_z" | "iforest"
+
+
+DETECTOR_SPECS = (
+    DetectorSpec("D1", SPECTRAL_COLUMNS, "robust_z"),
+    DetectorSpec("D2", SPECTRAL_COLUMNS, "iforest"),
+    DetectorSpec("B1", VOLUME_COLUMNS, "robust_z"),
+    DetectorSpec("B2", ENTROPY_COLUMNS, "robust_z"),
+)
+
+
+def build_detector(spec: DetectorSpec):
+    """Нова ненавчена модель за описом."""
+    if spec.kind == "robust_z":
+        return RobustZDetector()
+    if spec.kind == "iforest":
+        return IForestDetector()
+    raise ValueError(f"невідомий вид детектора: {spec.kind!r}")
+
+
+def calibrate(normal_features: pd.DataFrame, spec: DetectorSpec, fpr_target: float = 0.01):
+    """Навчання на train-частині нормального дня і поріг на val-частині."""
+    X = normal_features[list(spec.columns)].to_numpy(dtype=np.float64)
+    train, val, _ = time_split(len(X))
+    det = build_detector(spec).fit(X[train])
+    return det, choose_threshold(det.score(X[val]), fpr_target)
+
+
+def evaluate_on(features: pd.DataFrame, spec: DetectorSpec, detector, threshold: float) -> dict:
+    """Метрики детектора на таблиці ознак із колонкою label."""
+    X = features[list(spec.columns)].to_numpy(dtype=np.float64)
+    scores = detector.score(X)
+    y_pred = alarms(scores, threshold).astype(int)
+    y_true = features["label"].to_numpy().astype(int)
+    out = window_metrics(y_true, y_pred, scores)
+    out.update(detection_delay(y_true, y_pred))
+    out["detector"] = spec.name
+    out["threshold"] = float(threshold)
+    return out
+
+
+def detectability_threshold(
+    normal_lambda1: np.ndarray, victim_degree: float, k: float = 3.0
+) -> float:
+    """N* з умови Т4: найменша кількість джерел, за якої sqrt(d_v + N) > μ̂ + k·σ̂."""
+    x = np.asarray(normal_lambda1, dtype=np.float64)
+    center = float(np.median(x))
+    sigma = float(np.median(np.abs(x - center)) * MAD_SCALE)
+    return max((center + k * sigma) ** 2 - victim_degree, 0.0)
+
+
+def leave_one_out_specs(spec: DetectorSpec) -> list[DetectorSpec]:
+    """Копії детектора, у кожній з яких вилучено одну ознаку (абляція E3)."""
+    return [
+        DetectorSpec(f"{spec.name}-{dropped}", tuple(c for c in spec.columns if c != dropped), spec.kind)
+        for dropped in spec.columns
+    ]
+
+
+def sensitivity_table(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    scenarios: Sequence[str],
+    n_bots_grid: Sequence[int],
+    victim: int,
+    n_positions: int = 20,
+    weight: str = "log",
+    fpr_target: float = 0.01,
+    seed: int = 0,
+    specs: Sequence[DetectorSpec] = DETECTOR_SPECS,
+) -> pd.DataFrame:
+    """E1: recall залежно від сценарію, кількості ботів і детектора.
+
+    Калібрування — на чистих ознаках того ж дня, оцінювання — на ознаках з інжекцією.
+    """
+    from .injection import choose_start_windows
+
+    clean = compute_feature_table(edges, windows, weight=weight)
+    calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
+    victim_degree = float(
+        ((edges["ip_a"] == victim) | (edges["ip_b"] == victim)).groupby(edges["window_id"]).sum().median()
+    )
+    n_star = detectability_threshold(clean["lambda1_bin"].to_numpy(), victim_degree)
+
+    rows: list[dict] = []
+    for scenario in scenarios:
+        for n_bots in n_bots_grid:
+            cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, seed=seed)
+            positions = choose_start_windows(windows, n_positions, cfg.duration, seed)
+            injected_edges, labels = inject_many(edges, windows, cfg, positions)
+            features = compute_feature_table(injected_edges, windows, weight=weight, labels=labels)
+            for name, (spec, det, thr) in calibrated.items():
+                metrics = evaluate_on(features, spec, det, thr)
+                rows.append(
+                    {
+                        "scenario": scenario,
+                        "n_bots": int(n_bots),
+                        "victim_degree": victim_degree,
+                        "n_star": n_star,
+                        **metrics,
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def cost_table(edges: pd.DataFrame, weight: str = "log") -> pd.DataFrame:
+    """E4: час обчислення ознак одного вікна залежно від його розміру."""
+    rows: list[dict] = []
+    for wid, group in edges.groupby("window_id"):
+        started = time.perf_counter()
+        feats = window_features(group, weight=weight)
+        rows.append(
+            {
+                "window_id": int(wid),
+                "n_nodes": feats["n_nodes"],
+                "n_edges": feats["n_edges"],
+                "seconds": time.perf_counter() - started,
+            }
+        )
+    return pd.DataFrame(rows)
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_experiments.py -q
+```
+
+Очікується: `7 passed`. Якщо `test_sensitivity_table...` падає на recall < 1.0 — не «підкручувати» тест: перевірити, що інжекція дійсно піднімає `lambda1_bin` (див. `test_injection_raises_lambda1_in_injected_windows_only`), бо це той самий механізм.
+
+- [ ] **Крок 5: Коміт**
+
+```bash
+git add src/specad/experiments.py tests/test_experiments.py
+git commit -m "Додано експериментальні функції E1 та E4" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 11: CLI етапу 3 — прогін E1–E4 і рисунки
+
+**Файли:**
+- Створити: `scripts/run_experiments.py`
+- Тест: `tests/test_run_experiments_cli.py`
+
+**Інтерфейси:**
+- Споживає: усе з задач 7–10.
+- Віддає: CLI `scripts/run_experiments.py --experiment E1|E2|E3|E4 ...`, файли `results/metrics/<experiment>.csv` і `results/figures/<experiment>.pdf`.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+`tests/test_run_experiments_cli.py`:
+
+```python
+"""Прогін E1 та E4 через CLI на синтетичному фоні."""
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from tests.test_pipeline import background
+
+
+def prepare(tmp_path):
+    edges, windows = background(40)
+    edges_path = tmp_path / "edges.parquet"
+    windows_path = tmp_path / "windows.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    return edges_path, windows_path
+
+
+def test_e1_writes_metrics_and_figure(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S1,S2",
+        "--n-bots-grid", "10,100",
+        "--positions", "3",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E1.csv")
+    assert {"scenario", "n_bots", "detector", "recall", "n_star"} <= set(table.columns)
+    assert len(table) == 2 * 2 * 4
+    assert (tmp_path / "figures" / "E1.pdf").exists()
+
+
+def test_e4_writes_cost_table_and_figure(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E4",
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E4.csv")
+    assert len(table) == 40 and table["seconds"].min() > 0
+    assert (tmp_path / "figures" / "E4.pdf").exists()
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_run_experiments_cli.py -q
+```
+
+Очікується: помилка `can't open file 'scripts/run_experiments.py'` і `returncode != 0`.
+
+- [ ] **Крок 3: Реалізувати `scripts/run_experiments.py`**
+
+```python
+#!/usr/bin/env python3
+"""Етап 3: прогін експериментів E1–E4, метрики в CSV і рисунки в PDF.
+
+Приклади:
+    # E1: чутливість на синтетиці
+    .venv/bin/python scripts/run_experiments.py --experiment E1 \
+        --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet \
+        --victim 192.168.10.50
+
+    # E2: реальні атаки, калібрування на понеділку
+    .venv/bin/python scripts/run_experiments.py --experiment E2 \
+        --normal-features results/features/monday_clean.parquet \
+        --features results/features/friday_real.parquet
+
+    # E3: абляції; E4: вартість
+    .venv/bin/python scripts/run_experiments.py --experiment E3 \
+        --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet \
+        --victim 192.168.10.50
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from specad.experiments import (  # noqa: E402
+    DETECTOR_SPECS,
+    calibrate,
+    cost_table,
+    evaluate_on,
+    leave_one_out_specs,
+    sensitivity_table,
+)
+from specad.ipaddr import ip_to_int  # noqa: E402
+from specad.pipeline import compute_feature_table  # noqa: E402
+
+
+def plot_e1(table: pd.DataFrame, path: Path) -> None:
+    scenarios = sorted(table["scenario"].unique())
+    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4), squeeze=False)
+    for ax, scenario in zip(axes[0], scenarios):
+        part = table[table["scenario"] == scenario]
+        for detector in sorted(part["detector"].unique()):
+            sub = part[part["detector"] == detector].sort_values("n_bots")
+            ax.plot(sub["n_bots"], sub["recall"], marker="o", label=detector)
+        n_star = float(part["n_star"].iloc[0])
+        ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"сценарій {scenario}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def plot_bars(table: pd.DataFrame, column: str, path: Path, title: str) -> None:
+    fig, ax = plt.subplots(figsize=(6, 4))
+    ax.bar(table["detector"], table[column])
+    ax.set_ylabel(column)
+    ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def plot_e4(table: pd.DataFrame, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.scatter(table["n_nodes"], table["seconds"] * 1000.0, s=12)
+    ax.set_xlabel("вершин у вікні")
+    ax.set_ylabel("мс на вікно")
+    ax.set_title("вартість обчислення ознак")
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="прогін експериментів E1–E4")
+    ap.add_argument("--experiment", required=True, choices=["E1", "E2", "E3", "E4"])
+    ap.add_argument("--edges", default="")
+    ap.add_argument("--windows", default="")
+    ap.add_argument("--features", default="", help="ознаки дня з атаками (E2)")
+    ap.add_argument("--normal-features", default="", help="чисті ознаки для калібрування (E2)")
+    ap.add_argument("--victim", default="192.168.10.50")
+    ap.add_argument("--scenarios", default="S1,S2,S3,S4")
+    ap.add_argument("--n-bots-grid", default="1,10,50,100,500,2000")
+    ap.add_argument("--positions", type=int, default=20)
+    ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
+    ap.add_argument("--fpr-target", type=float, default=0.01)
+    ap.add_argument("--metrics-dir", default="results/metrics")
+    ap.add_argument("--figures-dir", default="results/figures")
+    args = ap.parse_args()
+
+    metrics_dir = Path(args.metrics_dir)
+    figures_dir = Path(args.figures_dir)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = metrics_dir / f"{args.experiment}.csv"
+    pdf_path = figures_dir / f"{args.experiment}.pdf"
+
+    if args.experiment in {"E1", "E3", "E4"}:
+        if not args.edges or not args.windows:
+            raise SystemExit("для цього експерименту потрібні --edges і --windows")
+        edges = pd.read_parquet(args.edges)
+        windows = pd.read_parquet(args.windows)
+
+    if args.experiment == "E1":
+        table = sensitivity_table(
+            edges,
+            windows,
+            scenarios=tuple(args.scenarios.split(",")),
+            n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+            victim=ip_to_int(args.victim),
+            n_positions=args.positions,
+            weight=args.weight,
+            fpr_target=args.fpr_target,
+        )
+        table.to_csv(csv_path, index=False)
+        plot_e1(table, pdf_path)
+
+    elif args.experiment == "E2":
+        if not args.features or not args.normal_features:
+            raise SystemExit("для E2 потрібні --features і --normal-features")
+        normal = pd.read_parquet(args.normal_features)
+        attacked = pd.read_parquet(args.features)
+        rows = []
+        for spec in DETECTOR_SPECS:
+            det, thr = calibrate(normal, spec, args.fpr_target)
+            rows.append(evaluate_on(attacked, spec, det, thr))
+        table = pd.DataFrame(rows)
+        table.to_csv(csv_path, index=False)
+        plot_bars(table, "f1", pdf_path, "E2: реальні атаки CIC-IDS2017")
+
+    elif args.experiment == "E3":
+        victim = ip_to_int(args.victim)
+        parts = []
+        for weight in ("bin", "log", "raw"):
+            part = sensitivity_table(
+                edges,
+                windows,
+                scenarios=tuple(args.scenarios.split(",")),
+                n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+                victim=victim,
+                n_positions=args.positions,
+                weight=weight,
+                fpr_target=args.fpr_target,
+            )
+            part["ablation"] = f"weight={weight}"
+            parts.append(part)
+        loo = sensitivity_table(
+            edges,
+            windows,
+            scenarios=tuple(args.scenarios.split(",")),
+            n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+            victim=victim,
+            n_positions=args.positions,
+            weight=args.weight,
+            fpr_target=args.fpr_target,
+            specs=tuple(leave_one_out_specs(DETECTOR_SPECS[0])),
+        )
+        loo["ablation"] = "leave-one-out"
+        parts.append(loo)
+        table = pd.concat(parts, ignore_index=True)
+        table.to_csv(csv_path, index=False)
+        summary = table.groupby("detector", as_index=False)["recall"].mean()
+        plot_bars(summary, "recall", pdf_path, "E3: абляції (середній recall)")
+
+    else:  # E4
+        table = cost_table(edges, weight=args.weight)
+        table.to_csv(csv_path, index=False)
+        plot_e4(table, pdf_path)
+
+    print(f"готово: {csv_path}, {pdf_path}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Крок 4: Запустити тест, переконатися, що проходить**
+
+```bash
+.venv/bin/pytest tests/test_run_experiments_cli.py -q
+```
+
+Очікується: `2 passed`.
+
+- [ ] **Крок 5: Запустити весь набір тестів**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: усі тести проходять (близько 60).
+
+- [ ] **Крок 6: Коміт**
+
+```bash
+git add scripts/run_experiments.py tests/test_run_experiments_cli.py
+git commit -m "Додано CLI етапу 3: експерименти E1-E4 і рисунки" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 12: Вимірювання зсуву часового поясу
+
+**Файли:**
+- Змінити: `src/specad/labels.py` (додати `estimate_tz_offset`)
+- Створити: `scripts/check_timezone.py`
+- Тест: `tests/test_labels.py` (додати тести)
+
+**Інтерфейси:**
+- Споживає: `victim_packet_rate`, `label_windows` із задачі 6.
+- Віддає: `estimate_tz_offset(edges, windows, intervals, dt, candidates=None) -> tuple[float, pd.DataFrame]`, CLI `scripts/check_timezone.py`.
+
+Навіщо: інтервали атак у документації датасету подані в локальному часі, і зсув відносно unix-часу PCAP не можна вгадати. Міра якості зсуву — у скільки разів середня інтенсивність трафіку до жертви у «атакованих» вікнах перевищує середню в решті вікон. Правильний зсув дає різке максимальне відношення.
+
+- [ ] **Крок 1: Написати тест, що падає**
+
+Додати в кінець `tests/test_labels.py`:
+
+```python
+def test_estimate_tz_offset_recovers_a_known_shift():
+    from specad.labels import estimate_tz_offset
+
+    true_offset = -3.0
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:05", VICTIM),)
+    n = 40
+    base = ts_of("2017-07-05 09:50", true_offset)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+            "packets": np.full(n, 100, dtype=np.int64),
+        }
+    )
+    attacked = (windows["win_start_ts"] >= ts_of("2017-07-05 10:00", true_offset)) & (
+        windows["win_start_ts"] < ts_of("2017-07-05 10:05", true_offset)
+    )
+    v = ip_to_int(VICTIM)
+    other = ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": windows["window_id"].to_numpy(),
+            "ip_a": np.full(n, min(v, other), dtype=np.uint32),
+            "ip_b": np.full(n, max(v, other), dtype=np.uint32),
+            "packets": np.where(attacked, 10000, 10).astype(np.int32),
+        }
+    )
+    best, scan = estimate_tz_offset(edges, windows, intervals, dt=DT)
+    assert np.isclose(best, true_offset)
+    assert set(scan.columns) == {"tz_offset_hours", "ratio", "labelled_windows"}
+    assert scan["ratio"].max() > 10.0
+```
+
+- [ ] **Крок 2: Запустити тест, переконатися, що падає**
+
+```bash
+.venv/bin/pytest tests/test_labels.py -q
+```
+
+Очікується: `ImportError: cannot import name 'estimate_tz_offset'`.
+
+- [ ] **Крок 3: Додати функцію в `src/specad/labels.py`**
+
+Дописати в кінець файлу:
+
+```python
+def estimate_tz_offset(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    intervals: tuple[AttackInterval, ...],
+    dt: float,
+    candidates: np.ndarray | None = None,
+) -> tuple[float, pd.DataFrame]:
+    """Зсув, за якого інтервали атак найкраще накладаються на пік трафіку до жертви.
+
+    Для кожного зсуву-кандидата рахується відношення середньої інтенсивності трафіку до
+    жертви у розмічених вікнах до середньої в усіх інших. Повертає (найкращий зсув,
+    таблиця сканування) — таблицю варто показати в роботі як обґрунтування вибору.
+    """
+    if candidates is None:
+        candidates = np.arange(-12.0, 12.5, 0.5)
+    victim_ip = intervals[0].victim
+    rate = victim_packet_rate(edges, victim_ip)
+    series = (
+        windows[["window_id"]]
+        .assign(rate=windows["window_id"].map(rate).fillna(0.0).to_numpy(dtype=np.float64))["rate"]
+        .to_numpy()
+    )
+    rows: list[dict] = []
+    for offset in candidates:
+        labels = label_windows(windows, intervals, dt, float(offset)).astype(bool)
+        inside = series[labels]
+        outside = series[~labels]
+        ratio = (
+            float(inside.mean() / outside.mean())
+            if inside.size and outside.size and outside.mean() > 0
+            else 0.0
+        )
+        rows.append(
+            {
+                "tz_offset_hours": float(offset),
+                "ratio": ratio,
+                "labelled_windows": int(labels.sum()),
+            }
+        )
+    scan = pd.DataFrame(rows)
+    best = float(scan.loc[scan["ratio"].idxmax(), "tz_offset_hours"])
+    return best, scan
+```
+
+- [ ] **Крок 4: Реалізувати `scripts/check_timezone.py`**
+
+```python
+#!/usr/bin/env python3
+"""Перевірка зсуву часового поясу для розмітки CIC-IDS2017.
+
+Приклад:
+    .venv/bin/python scripts/check_timezone.py --day friday \
+        --edges data/edges/friday_w30.parquet --windows data/windows/friday_w30.parquet
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import pandas as pd  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from specad.labels import CICIDS2017, estimate_tz_offset, victim_packet_rate  # noqa: E402
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="вимірювання зсуву часу для розмітки")
+    ap.add_argument("--day", required=True, choices=sorted(CICIDS2017))
+    ap.add_argument("--edges", required=True)
+    ap.add_argument("--windows", required=True)
+    ap.add_argument("--dt", type=float, default=30.0)
+    ap.add_argument("--figures-dir", default="results/figures")
+    args = ap.parse_args()
+
+    edges = pd.read_parquet(args.edges)
+    windows = pd.read_parquet(args.windows)
+    intervals = CICIDS2017[args.day]
+    best, scan = estimate_tz_offset(edges, windows, intervals, args.dt)
+
+    print(scan.sort_values("ratio", ascending=False).head(5).to_string(index=False))
+    print(f"\nнайкращий зсув: {best:+.1f} год")
+    print("використовуйте його як --tz-offset у scripts/compute_features.py")
+
+    rate = victim_packet_rate(edges, intervals[0].victim)
+    fig, axes = plt.subplots(2, 1, figsize=(8, 6))
+    axes[0].plot(rate.index, rate.to_numpy())
+    axes[0].set_title(f"пакети до жертви {intervals[0].victim} ({args.day})")
+    axes[0].set_xlabel("вікно")
+    axes[1].plot(scan["tz_offset_hours"], scan["ratio"], marker="o", ms=3)
+    axes[1].axvline(best, color="red", linestyle="--", label=f"{best:+.1f} год")
+    axes[1].set_xlabel("зсув, годин")
+    axes[1].set_ylabel("відношення інтенсивностей")
+    axes[1].legend()
+    fig.tight_layout()
+    out = Path(args.figures_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out / f"tz_check_{args.day}.pdf")
+    print(f"рисунок: {out / f'tz_check_{args.day}.pdf'}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Крок 5: Запустити тести, переконатися, що проходять**
+
+```bash
+.venv/bin/pytest tests/test_labels.py -q
+```
+
+Очікується: `6 passed`.
+
+- [ ] **Крок 6: Коміт**
+
+```bash
+git add src/specad/labels.py scripts/check_timezone.py tests/test_labels.py
+git commit -m "Додано вимірювання зсуву часового поясу датасету" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+### Задача 13: Прогін на реальних даних
+
+Це не код, а процедура. Виконується після того, як PCAP CIC-IDS2017 завантажені в `data/raw/`. Кожен крок має очікуваний результат; якщо результат інший — спершу розбираємося з причиною, і тільки потім ідемо далі.
+
+**Файли:**
+- Створити: `docs/runs/2026-xx-xx-real-data.md` (журнал прогону: команди, час виконання, числа, висновки)
+
+- [ ] **Крок 1: Перевірити місце на диску**
+
+```bash
+df -h . | tail -1
+```
+
+Очікується: вільно ≥ 35 ГБ. Якщо менше — звільнити місце або обробляти по одному дню з видаленням PCAP після кроку 2.
+
+- [ ] **Крок 2: Швидкий прогін на 200 тисячах пакетів понеділка**
+
+```bash
+.venv/bin/python scripts/extract_edges.py --pcap data/raw/Monday-WorkingHours.pcap \
+    --day monday_sample --dt 30 --max-packets 200000
+```
+
+Очікується: повідомлення «готово: N вікон…», `late_packets` — одиниці або нулі. Якщо запізнілих пакетів багато (більше 1 % від усіх) — зафіксувати це в журналі прогону, бо це означає немонотонність захоплення.
+
+- [ ] **Крок 3: Наскрізна перевірка на зразку**
+
+```bash
+.venv/bin/python scripts/compute_features.py \
+    --edges data/edges/monday_sample_w30.parquet \
+    --windows data/windows/monday_sample_w30.parquet \
+    --out results/features/sample_S1_500.parquet \
+    --inject S1 --n-bots 500 --victim 192.168.10.50 --positions 5
+```
+
+Очікується: `label` = 1 у п'яти вікнах, і в них `lambda1_bin` помітно вищий. Перевірка:
+
+```bash
+.venv/bin/python - <<'EOF'
+import pandas as pd
+t = pd.read_parquet("results/features/sample_S1_500.parquet")
+print(t.groupby("label")[["lambda1_bin", "packets"]].describe().T)
+print("жертва в top-1:", (t[t.label == 1].victim_top1 == 3232238130).mean())
+EOF
+```
+
+Очікується: максимум `lambda1_bin` серед чистих вікон менший за мінімум серед атакованих; жертва в top-1 у всіх атакованих вікнах.
+
+- [ ] **Крок 4: Повна обробка трьох днів**
+
+```bash
+for day in Monday Wednesday Friday; do
+  .venv/bin/python scripts/extract_edges.py --pcap "data/raw/${day}-WorkingHours.pcap" \
+      --day "$(echo "$day" | tr 'A-Z' 'a-z')" --dt 30
+done
+```
+
+Очікується: по одному файлу в `data/edges/` і `data/windows/` на день. Орієнтовний час — десятки хвилин на день; записати фактичний у журнал.
+
+- [ ] **Крок 5: Виміряти зсув часу і розмітити дні з атаками**
+
+```bash
+.venv/bin/python scripts/check_timezone.py --day wednesday \
+    --edges data/edges/wednesday_w30.parquet --windows data/windows/wednesday_w30.parquet
+.venv/bin/python scripts/check_timezone.py --day friday \
+    --edges data/edges/friday_w30.parquet --windows data/windows/friday_w30.parquet
+```
+
+Очікується: обидва дні дають однаковий найкращий зсув із відношенням інтенсивностей помітно більшим за 1 (орієнтовно ≥ 3). Якщо зсуви різні або відношення близьке до 1 — інтервали в `labels.CICIDS2017` не відповідають завантаженому датасету: звірити з його документацією і виправити константи, потім повторити.
+
+- [ ] **Крок 6: Порахувати ознаки для трьох днів**
+
+```bash
+OFFSET=<зсув із кроку 5>
+.venv/bin/python scripts/compute_features.py --edges data/edges/monday_w30.parquet \
+    --windows data/windows/monday_w30.parquet --out results/features/monday_clean.parquet
+for day in wednesday friday; do
+  .venv/bin/python scripts/compute_features.py --edges "data/edges/${day}_w30.parquet" \
+      --windows "data/windows/${day}_w30.parquet" --out "results/features/${day}_real.parquet" \
+      --day "$day" --tz-offset "$OFFSET" --dt 30
+done
+```
+
+Очікується: у `monday_clean` немає атакованих вікон; у двох інших кількість атакованих вікон відповідає тривалості інтервалів (середа ≈ 150 вікон, п'ятниця ≈ 40 при Δt = 30 с).
+
+- [ ] **Крок 7: Перевірити, скільком IP належить атакуючий трафік**
+
+```bash
+.venv/bin/python - <<'EOF'
+import pandas as pd
+from specad.ipaddr import int_to_ip
+edges = pd.read_parquet("data/edges/friday_w30.parquet")
+features = pd.read_parquet("results/features/friday_real.parquet")
+attacked = set(features.loc[features.label == 1, "window_id"])
+part = edges[edges.window_id.isin(attacked)]
+top = part.groupby(["ip_a", "ip_b"])["packets"].sum().sort_values(ascending=False).head(10)
+print(top.rename(lambda x: x).to_string())
+print("унікальних адрес у атакованих вікнах:", len(set(part.ip_a) | set(part.ip_b)))
+EOF
+```
+
+Очікується: підтвердження ризику зі специфікації — атака йде з одного-двох IP. Цей результат **прямо цитується в розділі 4 роботи**: він пояснює, чому перевагу спектральних ознак показуємо на синтетиці (E1), а не на E2.
+
+- [ ] **Крок 8: Прогнати всі експерименти**
+
+```bash
+.venv/bin/python scripts/run_experiments.py --experiment E1 \
+    --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet
+.venv/bin/python scripts/run_experiments.py --experiment E2 \
+    --normal-features results/features/monday_clean.parquet \
+    --features results/features/friday_real.parquet
+.venv/bin/python scripts/run_experiments.py --experiment E2 \
+    --normal-features results/features/monday_clean.parquet \
+    --features results/features/wednesday_real.parquet \
+    --metrics-dir results/metrics/wednesday
+.venv/bin/python scripts/run_experiments.py --experiment E3 \
+    --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet
+.venv/bin/python scripts/run_experiments.py --experiment E4 \
+    --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet
+```
+
+Очікується: CSV і PDF для кожного експерименту. Ключові числа (recall D1 проти B1 на S2, N* проти емпіричного порога, F1 на реальних атаках, мс на вікно) виписати в журнал прогону — саме вони йдуть у розділ 4 роботи.
+
+- [ ] **Крок 9: Абляція за розміром вікна**
+
+```bash
+for dt in 10 60; do
+  for day in monday friday; do
+    .venv/bin/python scripts/extract_edges.py --pcap "data/raw/$( [ $day = monday ] && echo Monday || echo Friday )-WorkingHours.pcap" \
+        --day "$day" --dt "$dt"
+  done
+done
+```
+
+Далі повторити кроки 6 і 8 для `_w10` і `_w60`. Очікується: порівняння трьох Δt у таблиці для розділу 4.
+
+- [ ] **Крок 10: Коміт журналу прогону та результатів**
+
+```bash
+git add docs/runs results/metrics results/figures
+git commit -m "Додано журнал прогону на реальних даних і результати експериментів" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
+## Самоперевірка плану
+
+**Покриття специфікації:**
+
+| Розділ специфікації | Задача |
+|---|---|
+| 4.1 модель графа | 2 (`graph.py`), 3 (`windowing.py`) |
+| 4.2 спектральні ознаки | 1 (`spectral.py`), 2 (`features.py`) |
+| 4.3 детектори D1/D2, розбиття 60/20/20, поріг за FPR | 7 |
+| 4.4 базові методи B1/B2 | 7 (набори колонок) + 10 (`DETECTOR_SPECS`) |
+| 4.4 B3 (PCA), необов'язковий | не заплановано окремою задачею — за наявності часу додається як ще один `DetectorSpec`; у графіку це тиждень 7 |
+| 4.5 локалізація жертви | 2 (`victim_top1/top3`), 8 (`localization_accuracy`) |
+| 4.6 Т1–Т4 | 1 і 2 перевіряють Т1–Т2 тестами на зірці та повному графі; Т4 закодована в `detectability_threshold` (задача 10) і перевіряється в E1 |
+| 5.1 реальні дані, зсув часу | 6, 12, 13 |
+| 5.2 інжекція S1–S4 | 5, 9 |
+| 6 експерименти E1–E4 | 10, 11, 13 |
+| 7 архітектура, формати parquet | 4, 9, 11 (схеми в `extract_edges.py`, контракти в шапці плану) |
+| 8 верифікація | тести в кожній задачі + задача 13 |
+
+**Прогалини, зафіксовані свідомо:** B3 (PCA-метод) лишається необов'язковим, як і в специфікації; окремої задачі під нього немає, бо він додається одним рядком у `DETECTOR_SPECS` після того, як основні результати отримані.
+
+**Перевірка узгодженості типів:** назви ознак (`lambda1_bin`, `lambda1_w`, `gap_bin`, `ipr_v1`, `lambda2_lsym`) однакові в задачах 2, 7, 10; колонки таблиць ребер (`window_id`, `win_start_ts`, `ip_a`, `ip_b`, `packets`, `bytes`) — у задачах 3, 4, 5, 9; `label` як int8 — у задачах 6, 9, 10; `InjectionConfig` створюється лише через `config_for` у задачах 9–11.
+
+**Заповнювачів немає:** у плані немає «TBD», «реалізувати пізніше» чи кроків без коду.
