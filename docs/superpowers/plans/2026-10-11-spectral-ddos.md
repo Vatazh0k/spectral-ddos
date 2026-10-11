@@ -35,7 +35,7 @@
 | `packets` | int32 |
 | `bytes` | int64 |
 
-`data/windows/<day>_w<dt>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, `packets` int64, `bytes` int64, `n_nodes` int32, `n_edges` int32, `entropy_src` float64, `entropy_dst` float64, `late_packets` int32.
+`data/windows/<day>_w<dt>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, `packets` int64, `bytes` int64, `n_nodes` int32, `n_edges` int32, `entropy_src` float64, `entropy_dst` float64, `late_packets` int32, `self_loop_packets` int32. `n_nodes` і `n_edges` рахуються з ребер (без петель), тобто описують той самий граф, що бачать ознаки.
 
 `results/features/<run_id>.parquet` — один рядок на вікно: `window_id`, `win_start_ts`, ознаки `lambda1_bin`, `lambda1_w`, `gap_bin`, `ipr_v1`, `lambda2_lsym` (float64), контекст `n_nodes`, `n_edges`, `packets`, `bytes`, `entropy_src`, `entropy_dst`, локалізація `victim_top1` uint32 і `victim_top3` list<uint32>, розмітка `label` int8, метадані прогону `scenario` str, `n_bots` int32, `volume_ratio` float64, `weight` str.
 
@@ -484,6 +484,27 @@ def test_self_loops_are_dropped():
 def test_empty_window_gives_empty_matrix():
     A, nodes = build_adjacency(edges([]))
     assert A.shape == (0, 0) and nodes.size == 0
+
+
+def test_empty_window_still_validates_the_weight_scheme():
+    # інакше хибна схема проходила б непомітно на порожніх вікнах
+    with pytest.raises(ValueError):
+        build_adjacency(edges([]), weight="sqrt")
+
+
+def test_duplicate_rows_do_not_inflate_the_binary_weight():
+    A, _ = build_adjacency(edges([("10.0.0.1", "10.0.0.2", 3), ("10.0.0.1", "10.0.0.2", 5)]))
+    assert A.toarray()[0, 1] == 1.0
+
+
+def test_weights_land_on_the_right_pairs():
+    rows = [("10.0.0.9", "10.0.0.1", 7), ("10.0.0.3", "10.0.0.9", 11), ("10.0.0.1", "10.0.0.3", 13)]
+    A, nodes = build_adjacency(edges(rows), weight="raw")
+    index = {int(ip): i for i, ip in enumerate(nodes)}
+    dense = A.toarray()
+    for a, b, packets in rows:
+        i, j = index[ip_to_int(a)], index[ip_to_int(b)]
+        assert dense[i, j] == packets and dense[j, i] == packets
 ```
 
 `tests/test_features.py`:
@@ -544,6 +565,36 @@ def test_empty_window_gives_zero_features():
     f = window_features(star_edges(0))
     assert f["n_nodes"] == 0 and f["lambda1_bin"] == 0.0 and f["victim_top1"] == 0
     assert f["victim_top3"] == []
+
+
+def test_window_with_only_self_loops_has_no_graph_and_no_victim():
+    # пакет з адреси на саму себе не описує взаємодії; інакше ipr_v1 дорівнював би 1.0
+    # на графі без жодного ребра, тобто давав би максимальний сигнал аномалії з нічого
+    loops = pd.DataFrame(
+        {
+            "ip_a": np.array([ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2")], dtype=np.uint32),
+            "ip_b": np.array([ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2")], dtype=np.uint32),
+            "packets": np.array([5, 7], dtype=np.int32),
+        }
+    )
+    f = window_features(loops)
+    assert f["n_nodes"] == 0 and f["n_edges"] == 0
+    assert f["ipr_v1"] == 0.0 and f["victim_top3"] == []
+
+
+def test_n_edges_counts_graph_edges_not_rows():
+    f = window_features(star_edges(4))
+    assert f["n_edges"] == 4
+    with_duplicate = pd.concat([star_edges(4), star_edges(4).head(1)], ignore_index=True)
+    assert window_features(with_duplicate)["n_edges"] == 4
+
+
+def test_victim_top3_order_is_stable():
+    first = window_features(star_edges(50))["victim_top3"]
+    second = window_features(star_edges(50))["victim_top3"]
+    assert first == second
+    assert first[0] == ip_to_int(VICTIM)
+    assert first[1] < first[2]  # серед рівних за |v₁| ботів порядок за адресою
 ```
 
 - [ ] **Крок 2: Запустити тести, переконатися, що падають**
@@ -591,15 +642,20 @@ WEIGHTS = ("bin", "log", "raw")
 """Схеми ваг ребра: наявність зв'язку, log(1+пакети), кількість пакетів."""
 
 
+def check_weight(weight: str) -> None:
+    """Перевірка схеми ваг окремо від обчислення: порожнє вікно теж має її проходити."""
+    if weight not in WEIGHTS:
+        raise ValueError(f"невідома схема ваг: {weight!r}, очікується одна з {WEIGHTS}")
+
+
 def edge_weights(packets: np.ndarray, weight: str) -> np.ndarray:
     """Ваги ребер за вибраною схемою."""
+    check_weight(weight)
     if weight == "bin":
         return np.ones(len(packets), dtype=np.float64)
     if weight == "log":
         return np.log1p(np.asarray(packets, dtype=np.float64))
-    if weight == "raw":
-        return np.asarray(packets, dtype=np.float64)
-    raise ValueError(f"невідома схема ваг: {weight!r}, очікується одна з {WEIGHTS}")
+    return np.asarray(packets, dtype=np.float64)
 
 
 def build_adjacency(
@@ -607,18 +663,26 @@ def build_adjacency(
 ) -> tuple[sp.csr_matrix, np.ndarray]:
     """Агрегати ребер вікна → (A, nodes), де nodes[i] — IP вершини з індексом i.
 
-    edges: колонки ip_a, ip_b, packets. Матриця симетрична, петлі відкидаються.
+    edges: колонки ip_a, ip_b, packets. Матриця симетрична, без петель і без явно
+    збережених нулів (останнього вимагає спектральний шар: `connected_components`
+    вважає збережений нуль ребром). Рядки з ip_a == ip_b відкидаються разом із
+    вершинами, у яких інших ребер немає: граф описує взаємодію між різними адресами,
+    а вершина без ребер дала б хибний сигнал локалізації жертви.
     """
-    if len(edges) == 0:
+    check_weight(weight)
+    pairs = edges[edges["ip_a"] != edges["ip_b"]]
+    if len(pairs) == 0:
         return sp.csr_matrix((0, 0)), np.zeros(0, dtype=np.uint32)
-    ip_a = edges["ip_a"].to_numpy()
-    ip_b = edges["ip_b"].to_numpy()
+    ip_a = pairs["ip_a"].to_numpy()
+    ip_b = pairs["ip_b"].to_numpy()
     nodes, inv = np.unique(np.concatenate([ip_a, ip_b]), return_inverse=True)
-    half = len(edges)
-    w = edge_weights(edges["packets"].to_numpy(), weight)
+    half = len(pairs)
+    w = edge_weights(pairs["packets"].to_numpy(), weight)
     n = len(nodes)
     A = sp.coo_matrix((w, (inv[:half], inv[half:])), shape=(n, n))
     A = (A + A.T).tocsr()
+    if weight == "bin":
+        A.data[:] = 1.0  # дублікати чи дзеркальні рядки не повинні давати вагу 2
     A.setdiag(0.0)
     A.eliminate_zeros()
     return A, nodes.astype(np.uint32)
@@ -645,14 +709,21 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
     """Ознаки одного вікна за його агрегатами ребер.
 
     weight задає схему ваг для lambda1_w; структурні ознаки завжди рахуються на A_bin.
-    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁.
+    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁. У top3
+    не більше трьох адрес, а для вікна з менш ніж трьома вершинами — менше; порожній
+    список означає, що локалізувати нічого (victim_top1 тоді 0, але 0 — це законний
+    uint32, тому ознакою «нічого» є саме порожній top3).
+    n_nodes і n_edges беруться з матриці, тобто описують той самий граф, на якому
+    обчислені ознаки.
     """
     A_bin, nodes = build_adjacency(edges, weight="bin")
     A_w, _ = build_adjacency(edges, weight=weight)
     lam1_bin, v1 = spectral.principal_eigenpair(A_bin)
     vals = spectral.top_eigenvalues(A_bin, k=2)
     if v1.size:
-        order = np.argsort(-np.abs(v1))[:3]
+        # стабільний порядок: компоненти v₁ у зірці відрізняються на ~1e-17, тому
+        # нестабільне сортування давало б різний top3 на різних збірках BLAS
+        order = np.lexsort((nodes, -np.round(np.abs(v1), 12)))[:3]
         top3 = [int(nodes[i]) for i in order]
     else:
         top3 = []
@@ -663,7 +734,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
         "ipr_v1": spectral.ipr(v1),
         "lambda2_lsym": spectral.lambda2_normalized_laplacian(A_bin),
         "n_nodes": int(A_bin.shape[0]),
-        "n_edges": int(len(edges)),
+        "n_edges": int(A_bin.nnz // 2),
         "victim_top1": top3[0] if top3 else 0,
         "victim_top3": top3,
     }
@@ -675,7 +746,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
 .venv/bin/pytest tests/test_graph.py tests/test_features.py -q
 ```
 
-Очікується: `11 passed`.
+Очікується: `18 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -776,6 +847,17 @@ def test_late_packet_is_counted_in_current_window_and_tallied():
     assert sorted(edges["ip_b"].tolist()) == sorted([B, C])
 
 
+def test_self_loop_packets_make_no_edge_but_count_in_the_window():
+    edges, windows = aggregate(
+        [(1000.0, A, A, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT
+    )
+    assert len(edges) == 1 and (edges.iloc[0]["ip_a"], edges.iloc[0]["ip_b"]) == (A, B)
+    w = windows.iloc[0]
+    assert w["self_loop_packets"] == 1
+    assert w["packets"] == 2 and w["bytes"] == 60
+    assert w["n_nodes"] == 2 and w["n_edges"] == 1
+
+
 def test_iterator_yields_one_pair_per_window():
     out = list(iter_window_aggregates([(1000.0, A, B, 1), (1012.0, A, C, 1)], TS0, DT))
     assert [summary["window_id"] for _, summary in out] == [0, 1]
@@ -818,6 +900,7 @@ WINDOW_COLUMNS = (
     "entropy_src",
     "entropy_dst",
     "late_packets",
+    "self_loop_packets",
 )
 
 
@@ -853,17 +936,22 @@ def _summary(
     packets: int,
     total_bytes: int,
     late: int,
+    self_loops: int,
 ) -> dict:
+    # n_nodes і n_edges рахуються з ребер, щоб описувати той самий граф, що й ознаки:
+    # адреса, яка лише надсилала пакети сама собі, вершиною графа не стає
+    nodes = {ip for pair in edges for ip in pair}
     return {
         "window_id": int(window_id),
         "win_start_ts": float(start_ts),
         "packets": int(packets),
         "bytes": int(total_bytes),
-        "n_nodes": len(set(src_counts) | set(dst_counts)),
+        "n_nodes": len(nodes),
         "n_edges": len(edges),
         "entropy_src": shannon_entropy(src_counts.values()),
         "entropy_dst": shannon_entropy(dst_counts.values()),
         "late_packets": int(late),
+        "self_loop_packets": int(self_loops),
     }
 
 
@@ -878,6 +966,7 @@ def iter_window_aggregates(
     packets = 0
     total_bytes = 0
     late = 0
+    self_loops = 0
 
     for ts, src, dst, length in records:
         wid = int((ts - ts0) // dt)
@@ -886,26 +975,30 @@ def iter_window_aggregates(
         elif wid > cur:
             yield (
                 _edges_frame(cur, ts0 + cur * dt, edges),
-                _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late),
+                _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late, self_loops),
             )
             for empty_id in range(cur + 1, wid):
                 yield (
                     _edges_frame(empty_id, ts0 + empty_id * dt, {}),
-                    _summary(empty_id, ts0 + empty_id * dt, {}, {}, {}, 0, 0, 0),
+                    _summary(empty_id, ts0 + empty_id * dt, {}, {}, {}, 0, 0, 0, 0),
                 )
             edges, src_counts, dst_counts = {}, {}, {}
-            packets, total_bytes, late = 0, 0, 0
+            packets, total_bytes, late, self_loops = 0, 0, 0, 0
             cur = wid
         elif wid < cur:
             late += 1
 
-        key = (src, dst) if src <= dst else (dst, src)
-        slot = edges.get(key)
-        if slot is None:
-            edges[key] = [1, length]
+        if src == dst:
+            # пакет на самого себе не описує взаємодії: ребра не дає, але в обсяг вікна входить
+            self_loops += 1
         else:
-            slot[0] += 1
-            slot[1] += length
+            key = (src, dst) if src < dst else (dst, src)
+            slot = edges.get(key)
+            if slot is None:
+                edges[key] = [1, length]
+            else:
+                slot[0] += 1
+                slot[1] += length
         src_counts[src] = src_counts.get(src, 0) + 1
         dst_counts[dst] = dst_counts.get(dst, 0) + 1
         packets += 1
@@ -914,7 +1007,7 @@ def iter_window_aggregates(
     if cur is not None:
         yield (
             _edges_frame(cur, ts0 + cur * dt, edges),
-            _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late),
+            _summary(cur, ts0 + cur * dt, edges, src_counts, dst_counts, packets, total_bytes, late, self_loops),
         )
 
 
@@ -943,7 +1036,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `7 passed`.
+Очікується: `8 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -1191,6 +1284,7 @@ WINDOW_SCHEMA = pa.schema(
         ("entropy_src", pa.float64()),
         ("entropy_dst", pa.float64()),
         ("late_packets", pa.int32()),
+        ("self_loop_packets", pa.int32()),
     ]
 )
 
