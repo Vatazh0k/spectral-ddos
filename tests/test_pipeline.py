@@ -1,0 +1,118 @@
+"""Етап 2: агрегати ребер (+ інжекція) → таблиця ознак вікон."""
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from specad.features import FEATURE_NAMES
+from specad.injection import config_for
+from specad.ipaddr import ip_to_int
+from specad.pipeline import compute_feature_table, inject_many, median_window_packets
+
+VICTIM = ip_to_int("192.168.10.50")
+
+
+def background(n_windows: int = 12) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Фон: у кожному вікні три ребра по 100 пакетів між чотирма адресами."""
+    pairs = [("10.0.0.1", "10.0.0.2"), ("10.0.0.1", "192.168.10.50"), ("10.0.0.2", "10.0.0.3")]
+    rows = []
+    for wid in range(n_windows):
+        for a, b in pairs:
+            ia, ib = sorted((ip_to_int(a), ip_to_int(b)))
+            rows.append((wid, 1000.0 + 30.0 * wid, ia, ib, 100, 60000))
+    edges = pd.DataFrame(rows, columns=["window_id", "win_start_ts", "ip_a", "ip_b", "packets", "bytes"]).astype(
+        {"window_id": "int32", "ip_a": "uint32", "ip_b": "uint32", "packets": "int32", "bytes": "int64"}
+    )
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n_windows, dtype=np.int32),
+            "win_start_ts": 1000.0 + 30.0 * np.arange(n_windows),
+            "packets": np.full(n_windows, 300, dtype=np.int64),
+            "bytes": np.full(n_windows, 180000, dtype=np.int64),
+            "n_nodes": np.full(n_windows, 4, dtype=np.int32),
+            "n_edges": np.full(n_windows, 3, dtype=np.int32),
+            "entropy_src": np.full(n_windows, 1.5),
+            "entropy_dst": np.full(n_windows, 1.5),
+            "late_packets": np.zeros(n_windows, dtype=np.int32),
+        }
+    )
+    return edges, windows
+
+
+def test_median_window_packets_ignores_empty_windows():
+    _, windows = background(4)
+    windows.loc[0, "packets"] = 0
+    assert median_window_packets(windows) == 300.0
+
+
+def test_feature_table_has_one_row_per_window_with_all_columns():
+    edges, windows = background()
+    table = compute_feature_table(edges, windows, weight="log")
+    assert len(table) == len(windows)
+    for name in (*FEATURE_NAMES, "window_id", "win_start_ts", "packets", "entropy_src", "label", "weight"):
+        assert name in table.columns
+    assert table["label"].tolist() == [0] * len(windows)
+
+
+def test_injection_raises_lambda1_in_injected_windows_only():
+    edges, windows = background()
+    cfg = config_for("S1", n_bots=300, victim=VICTIM)
+    injected_edges, labels = inject_many(edges, windows, cfg, positions=[4])
+    table = compute_feature_table(injected_edges, windows, labels=labels)
+    assert labels.tolist() == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    attacked = table.loc[table["label"] == 1, "lambda1_bin"].to_numpy()
+    clean = table.loc[table["label"] == 0, "lambda1_bin"].to_numpy()
+    assert attacked.size == 1
+    assert attacked[0] > 5 * clean.max()
+    assert table.loc[table["label"] == 1, "victim_top1"].iloc[0] == VICTIM
+
+
+def test_injection_into_several_positions_uses_different_botnets():
+    edges, windows = background()
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    injected_edges, labels = inject_many(edges, windows, cfg, positions=[2, 7])
+    assert labels.sum() == 2
+    bots_first = set(injected_edges[injected_edges["window_id"] == 2]["ip_a"]) | set(
+        injected_edges[injected_edges["window_id"] == 2]["ip_b"]
+    )
+    bots_second = set(injected_edges[injected_edges["window_id"] == 7]["ip_a"]) | set(
+        injected_edges[injected_edges["window_id"] == 7]["ip_b"]
+    )
+    assert bots_first != bots_second
+
+
+def test_empty_window_produces_zero_features():
+    edges, windows = background(3)
+    edges = edges[edges["window_id"] != 1]
+    table = compute_feature_table(edges, windows)
+    assert table.loc[1, "lambda1_bin"] == 0.0 and table.loc[1, "n_nodes"] == 0
+
+
+def test_cli_writes_feature_parquet(tmp_path):
+    edges, windows = background()
+    edges_path = tmp_path / "edges.parquet"
+    windows_path = tmp_path / "windows.parquet"
+    out_path = tmp_path / "features.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--out", str(out_path),
+        "--weight", "log",
+        "--inject", "S1",
+        "--n-bots", "200",
+        "--victim", "192.168.10.50",
+        "--positions", "3",
+        "--seed", "0",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_parquet(out_path)
+    assert len(table) == len(windows)
+    assert table["label"].sum() == 3
+    assert table["scenario"].iloc[0] == "S1" and table["n_bots"].iloc[0] == 200
+    assert table.loc[table["label"] == 1, "lambda1_bin"].min() > table.loc[table["label"] == 0, "lambda1_bin"].max()
