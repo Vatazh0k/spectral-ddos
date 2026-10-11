@@ -5174,6 +5174,433 @@ git commit -m "E1: seed-и, вісь інтенсивності, чесний FP
 
 ---
 
+### Задача 17: параметри в артефактах, незалежні seed-и й дешева інжекція
+
+**Файли:**
+- Змінити: `src/specad/injection.py` (`_attack_frame`, незалежні seed-и)
+- Змінити: `src/specad/pipeline.py` (`inject_many` з одним concat; `FEATURE_DTYPES`)
+- Змінити: `src/specad/io_pcap.py` (перевірка типу каналу)
+- Змінити: `scripts/extract_edges.py` (суфікс для вибірки)
+- Змінити: `scripts/compute_features.py` (усі параметри в метаданих, обов'язковий `--tz-offset`)
+- Змінити: `scripts/run_experiments.py` (`dt_label` в іменах файлів, `plot_e3` по сценаріях)
+- Тест: `tests/test_injection.py`, `tests/test_pipeline.py`, `tests/test_io_pcap.py`,
+  `tests/test_extract_edges_cli.py`, `tests/test_run_experiments_cli.py`
+
+**Чому.** Решта важливих знахідок фінальної рецензії та замірів задачі 16.
+
+1. **Вартість інжекції.** Кожен виклик `inject` робив concat і сортування всієї денної таблиці
+   ребер, тож для 20 позицій день перебудовувався 20 разів. Заміри показали, що після кешування
+   чистих ознак саме це стало вузьким місцем. Тепер ребра атак збираються в список і доклеюються
+   одним concat.
+2. **Seed-и не були незалежні.** Позиція отримувала seed `cfg.seed + i`, тому seed 0 з позицією 1
+   і seed 1 з позицією 0 давали той самий ботнет. Для оцінки розкиду recall це погано: повтори
+   виявилися б корелованими. Тепер seed позиції походить від `SeedSequence([cfg.seed, i])`.
+3. **Параметри, що визначають числа, не зберігалися.** У таблиці ознак були лише `scenario`,
+   `n_bots` і `volume_ratio`. Не було ні `seed`, ні `duration`, ні `positions`, ні `dt`, ні —
+   найважливіше — `tz_offset`. До того ж `--tz-offset` мав значення за замовчуванням −3.0: хто
+   забув прапорець, діставав правдоподібну розмітку з вгаданого зсуву, хоча весь сенс
+   `check_timezone.py` у тому, що зсув міряють. Тепер зсув обов'язковий разом із `--day`.
+4. **`--max-packets` писав ті самі імена файлів**, що й повний прогін, тож швидка перевірка на
+   вибірці могла затерти денні агрегати, і далі всі числа були б хибні, а в артефактах жодного
+   слова про це.
+5. **Тип каналу не перевірявся.** Для не-Ethernet захоплення розбір кадрів дав би тихо неповні
+   дані. Три рядки перевірки — дешева страховка на єдиному вході, який не можна відтворити.
+6. **Абляція за Δt затирала себе.** E3 для 10, 30 і 60 с писав той самий `E3.csv`, тобто
+   лишався файл, що виглядає як повна абляція, а містить одну довжину вікна.
+7. **Рисунок E3 усереднював сценарії.** Після задачі 11 він уже не зводив усе в одну смужку, але
+   лінія досі змішувала S1, S2 і S4 при тому ж N, та ще й S3 з його одним важким джерелом.
+
+**Інтерфейси:**
+- Віддає: `injection._attack_frame(cfg, wid, win_start_ts, per_bot, bots) -> pd.DataFrame`;
+  `pipeline.inject_many` без змін у підписі, але з одним concat; колонки `seed`, `duration`,
+  `positions`, `dt`, `tz_offset` у таблиці ознак; імена файлів `E1_w30.csv` тощо.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_positions_of_different_seeds_use_different_botnets():
+    # seed позиції мусить залежати від обох чисел: інакше seed 0 з позицією 1 і seed 1 з
+    # позицією 0 давали б той самий ботнет, і повтори в E1 були б корельовані
+    from specad.pipeline import inject_many
+
+    edges = background()
+    windows = windows_for(background())
+    first, _, _ = inject_many(edges, windows, config_for("S1", n_bots=10, victim=VICTIM, seed=0), [1, 2])
+    second, _, _ = inject_many(edges, windows, config_for("S1", n_bots=10, victim=VICTIM, seed=1), [1, 2])
+
+    def bots_in(frame, wid):
+        part = frame[(frame["window_id"] == wid) & (frame["packets"] != 100)]
+        return set(part["ip_a"]) | set(part["ip_b"])
+
+    assert bots_in(first, 2) != bots_in(second, 1)
+    assert bots_in(first, 1) != bots_in(first, 2)
+```
+
+Додати в `tests/test_io_pcap.py`:
+
+```python
+def test_non_ethernet_capture_is_rejected(tmp_path):
+    # розбір кадрів не-Ethernet захоплення дав би тихо неповні дані
+    p = tmp_path / "raw.pcap"
+    with open(p, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh, linktype=dpkt.pcap.DLT_RAW)
+        writer.writepkt(b"\x45\x00\x00\x14" + b"\x00" * 16, ts=1.0)
+    with pytest.raises(ValueError, match="Ethernet"):
+        list(iter_packets(p))
+```
+
+Додати в `tests/test_extract_edges_cli.py`:
+
+```python
+def test_sample_run_does_not_overwrite_a_full_day(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1001.0, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out)).returncode == 0
+    assert run_cli(
+        "--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out), "--max-packets", "1"
+    ).returncode == 0
+    names = sorted(path.name for path in (out / "edges").iterdir())
+    assert names == ["monday_w30.parquet", "monday_w30_sample1.parquet"]
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_cli_records_every_parameter_that_shapes_the_numbers(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    out_path = tmp_path / "features.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path), "--out", str(out_path),
+        "--inject", "S1", "--n-bots", "50", "--victim", "192.168.10.50",
+        "--positions", "2", "--duration", "2", "--seed", "7", "--dt", "30",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_parquet(out_path)
+    row = table.iloc[0]
+    assert row["seed"] == 7 and row["duration"] == 2 and row["positions"] == 2
+    assert row["dt"] == 30.0 and row["bytes_per_packet"] == 500
+    assert np.isnan(row["tz_offset"])  # інжекція, реального зсуву тут немає
+
+
+def test_real_labelling_requires_a_measured_offset(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--out", str(tmp_path / "f.parquet"), "--day", "friday",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # зсув вимірюють, а не вгадують, тож без нього розмітка реального дня не робиться
+    assert proc.returncode == 2 and "--tz-offset" in proc.stderr
+```
+
+Додати в `tests/test_run_experiments_cli.py`:
+
+```python
+def test_window_length_label_goes_into_the_file_name(tmp_path):
+    # інакше прогони для 10, 30 і 60 с затирали б один файл
+    edges_path, windows_path = prepare(tmp_path)
+    for dt_label in ("10", "60"):
+        proc = run_e4(tmp_path, edges_path, windows_path, dt_label)
+        assert proc.returncode == 0, proc.stderr
+    names = sorted(path.name for path in (tmp_path / "metrics").iterdir())
+    assert names == ["E4_w10.csv", "E4_w60.csv"]
+```
+
+і допоміжну функцію поряд із `prepare`:
+
+```python
+def run_e4(tmp_path, edges_path, windows_path, dt_label: str) -> subprocess.CompletedProcess:
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E4",
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--dt-label", dt_label,
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_injection.py tests/test_io_pcap.py tests/test_extract_edges_cli.py tests/test_pipeline.py tests/test_run_experiments_cli.py -q
+```
+
+Очікується: однакові ботнети в тесті seed-ів, відсутній виняток про Ethernet, однакові імена
+файлів, `KeyError: 'seed'` і код виходу 0 замість 2 у тесті обов'язкового зсуву.
+
+- [ ] **Крок 3: Винести побудову ребер атаки в `src/specad/injection.py`**
+
+```python
+def _attack_frame(
+    cfg: InjectionConfig, wid: int, win_start_ts: float, per_bot: int, bots: np.ndarray
+) -> pd.DataFrame:
+    """Ребра однієї атаки в одному вікні."""
+    victim = np.uint32(cfg.victim)
+    return pd.DataFrame(
+        {
+            "window_id": np.full(len(bots), wid, dtype=np.int32),
+            "win_start_ts": np.full(len(bots), win_start_ts, dtype=np.float64),
+            "ip_a": np.minimum(bots, victim).astype(np.uint32),
+            "ip_b": np.maximum(bots, victim).astype(np.uint32),
+            "packets": np.full(len(bots), per_bot, dtype=np.int32),
+            "bytes": np.full(len(bots), per_bot * cfg.bytes_per_packet, dtype=np.int64),
+        }
+    )
+```
+
+`inject` переписується через нього (решта логіки та сама, зокрема перерахунок `n_nodes`/`n_edges`):
+
+```python
+    frames = [edges]
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
+        frames.append(_attack_frame(cfg, wid, ts_by_window[wid], per_bot, bots))
+```
+
+а також додається похідний seed позиції:
+
+```python
+def position_seed(seed: int, position_index: int) -> int:
+    """Seed ботнету для позиції: залежить від обох чисел.
+
+    Проста сума seed + індекс робила б повтори корельованими: seed 0 з позицією 1 і seed 1
+    з позицією 0 дали б той самий ботнет.
+    """
+    return int(np.random.SeedSequence([int(seed), int(position_index)]).generate_state(1)[0])
+```
+
+- [ ] **Крок 4: Переписати `inject_many` у `src/specad/pipeline.py`**
+
+```python
+def inject_many(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Інжекція в кілька початкових вікон.
+
+    Повертає (ребра, підсумки вікон, мітки). Ребра атак збираються в список і доклеюються
+    одним concat: окремий concat і сортування денної таблиці на кожну позицію були вузьким
+    місцем перебору (заміри в задачі 16).
+
+    Seed кожної позиції походить від (cfg.seed, номер позиції), тож ботнети різні й між
+    позиціями, і між повторами, але все лишається відтворюваним.
+    """
+    median_packets = median_window_packets(windows)
+    labels = np.zeros(len(windows), dtype=np.int8)
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    out_windows = windows.copy()
+
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    frames = [edges]
+    for i, start in enumerate(positions):
+        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+        bots = bot_ips(cfg_i.n_bots, cfg_i.seed, exclude)
+        exclude |= set(int(ip) for ip in bots)
+        per_bot = packets_per_bot(cfg_i, median_packets)
+        for offset in range(cfg_i.duration):
+            wid = int(start) + offset
+            if wid not in ts_by_window:
+                raise ValueError(f"вікна {wid} немає в таблиці вікон")
+            frames.append(_attack_frame(cfg_i, wid, ts_by_window[wid], per_bot, bots))
+            row = out_windows.index[id_to_row[wid]]
+            out_windows.loc[row, "packets"] += cfg_i.n_bots * per_bot
+            out_windows.loc[row, "bytes"] += cfg_i.n_bots * per_bot * cfg_i.bytes_per_packet
+            out_windows.loc[row, "entropy_src"] = np.nan
+            out_windows.loc[row, "entropy_dst"] = np.nan
+            labels[id_to_row[wid]] = 1
+
+    out_edges = pd.concat(frames, ignore_index=True).sort_values(
+        ["window_id", "ip_a", "ip_b"], ignore_index=True
+    )
+    touched = sorted({int(w) for w in np.flatnonzero(labels)})
+    for row_index in touched:
+        wid = int(windows["window_id"].iloc[row_index])
+        part = out_edges[out_edges["window_id"] == wid]
+        row = out_windows.index[row_index]
+        out_windows.loc[row, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
+        out_windows.loc[row, "n_edges"] = len(part)
+    return out_edges, out_windows, labels
+```
+
+Імпорти модуля доповнюються:
+
+```python
+from .injection import InjectionConfig, _attack_frame, bot_ips, inject, packets_per_bot, position_seed
+```
+
+а в `injection.py` приватна `_packets_per_bot` перейменовується на `packets_per_bot` (її тепер
+використовує і `pipeline`), із тим самим тілом.
+
+До `FEATURE_DTYPES` додаються нові колонки:
+
+```python
+    "seed": "int32",
+    "duration": "int32",
+    "positions": "int32",
+    "bytes_per_packet": "int32",
+```
+
+- [ ] **Крок 5: Перевірка типу каналу в `src/specad/io_pcap.py`**
+
+```python
+def _reader(fh: BinaryIO):
+    """PCAP чи PCAPNG — визначаємо за магічними байтами; канал має бути Ethernet."""
+    magic = fh.read(4)
+    fh.seek(0)
+    reader = dpkt.pcapng.Reader(fh) if magic == PCAPNG_MAGIC else dpkt.pcap.Reader(fh)
+    link_type = reader.datalink()
+    if link_type != dpkt.pcap.DLT_EN10MB:
+        raise ValueError(
+            f"захоплення записане не з Ethernet (datalink={link_type}): розбір кадрів дав би "
+            "тихо неповні дані, тож читання припинено"
+        )
+    return reader
+```
+
+- [ ] **Крок 6: Суфікс вибірки в `scripts/extract_edges.py`**
+
+```python
+    # вибірка не має затирати денні агрегати: далі всі числа були б хибні, і в артефактах
+    # про це не було б жодного слова
+    sample = f"_sample{args.max_packets}" if args.max_packets else ""
+    tag = f"{args.day}_w{args.dt:g}{sample}"
+```
+
+- [ ] **Крок 7: Параметри й обов'язковий зсув у `scripts/compute_features.py`**
+
+```python
+    ap.add_argument(
+        "--tz-offset",
+        type=float,
+        default=None,
+        help="зсув локального часу датасету; вимірюється scripts/check_timezone.py",
+    )
+```
+
+після `args = ap.parse_args()`:
+
+```python
+    if args.day in CICIDS2017 and args.tz_offset is None:
+        ap.error(
+            "--tz-offset обов'язковий разом із --day: зсув вимірюють "
+            "(scripts/check_timezone.py), а не вгадують"
+        )
+```
+
+метадані:
+
+```python
+    meta = {
+        "scenario": "",
+        "n_bots": 0,
+        "volume_ratio": 0.0,
+        "duration": 0,
+        "positions": 0,
+        "seed": args.seed,
+        "bytes_per_packet": 0,
+        "dt": args.dt,
+        "tz_offset": float("nan"),
+    }
+
+    if args.inject:
+        ...
+        meta.update(
+            {
+                "scenario": cfg.scenario,
+                "n_bots": cfg.n_bots,
+                "volume_ratio": cfg.volume_ratio,
+                "duration": cfg.duration,
+                "positions": len(positions),
+                "bytes_per_packet": cfg.bytes_per_packet,
+            }
+        )
+    elif args.day in CICIDS2017:
+        ...
+        meta.update({"scenario": f"real:{args.day}", "tz_offset": args.tz_offset})
+```
+
+- [ ] **Крок 8: Імена файлів і рисунок E3 у `scripts/run_experiments.py`**
+
+```python
+    suffix = f"_w{args.dt_label}" if args.dt_label else ""
+    csv_path = metrics_dir / f"{args.experiment}{suffix}.csv"
+    pdf_path = figures_dir / f"{args.experiment}{suffix}.pdf"
+```
+
+`plot_e3` отримує стовпець на сценарій:
+
+```python
+def plot_e3(table: pd.DataFrame, path: Path) -> None:
+    """Абляції: криві recall(N), стовпець на сценарій, лінія на абляцію.
+
+    Сценарії не усереднюються: S1 (об'ємний флуд), S2 (прихований) і S4 (підроблені
+    адреси) при тому самому N — це різні експерименти, а S3 взагалі має одне джерело.
+    Для абляцій ваг показуємо основний детектор D1, для leave-one-out — його варіанти.
+    """
+    shown = table[(table["detector"] == "D1") | (table["ablation"] == "leave-one-out")]
+    scenarios = sorted(shown["scenario"].unique())
+    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4.5), squeeze=False)
+    for ax, scenario in zip(axes[0], scenarios):
+        part = shown[shown["scenario"] == scenario]
+        for (ablation, detector), group in part.groupby(["ablation", "detector"]):
+            curve = group.groupby("n_bots", as_index=False)["recall"].mean()
+            label = detector if ablation == "leave-one-out" else ablation
+            ax.plot(curve["n_bots"], curve["recall"], marker="o", label=label)
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"E3, сценарій {scenario}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+```
+
+- [ ] **Крок 9: Запустити тести**
+
+```bash
+.venv/bin/pytest -q -W error
+```
+
+Очікується: уся збірка проходить без попереджень. Якщо `dpkt.pcap.Writer` не приймає `linktype` —
+не підганяти тест, а повідомити: тоді заголовок PCAP у тесті треба писати вручну.
+
+- [ ] **Крок 10: Коміт**
+
+```bash
+git add src/specad scripts tests
+git commit -m "Параметри в артефактах, незалежні seed-и, дешева інжекція" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
