@@ -4557,6 +4557,243 @@ git commit -m "Інжекція тепер видима для базових м
 
 ---
 
+### Задача 15: локалізація жертви в результатах і чужі атаки в тих самих захопленнях
+
+**Файли:**
+- Змінити: `src/specad/experiments.py` (`evaluate_on` рахує локалізацію й відкидає виключені вікна)
+- Змінити: `src/specad/labels.py` (`EXCLUDED_CICIDS2017`)
+- Змінити: `scripts/compute_features.py` (колонка `excluded`)
+- Змінити: `scripts/run_experiments.py` (E2 передає жертву)
+- Тест: `tests/test_experiments.py`, `tests/test_labels.py`, `tests/test_run_experiments_cli.py`
+
+**Чому.** Дві окремі знахідки фінальної рецензії.
+
+1. `localization_accuracy` реалізована й протестована, але не викликається нізвідки: ні
+   `evaluate_on`, ні E2 її не чіпають. Отже специфікація (розділи 4.5 і 6) вимагає точності
+   локалізації top-1 і top-3, а конвеєр не видає жодного числа — і третє твердження новизни
+   лишилося б без підтвердження. Маска не була визначена в коді, бо викликача не існувало; тепер
+   вона визначена явно: атаковані вікна, у яких детектор підняв тривогу (локалізувати жертву у
+   вікні, яке детектор пропустив, сенсу не має).
+2. У тих самих захопленнях CIC-IDS2017 є атаки, що не належать до класу DDoS/DoS: Heartbleed у
+   середу, PortScan і ботнет ARES у п'ятницю. Вони лишалися з міткою 0, тобто реальний атакуючий
+   трафік рахувався хибними тривогами й роздував FPR. Такі вікна не можна рахувати ні атакою (поза
+   межами роботи), ні нормою, тож вони відкидаються з оцінювання окремою колонкою.
+
+**Інтерфейси:**
+- Споживає: `localization_accuracy` (`evaluate.py`), `label_windows` і `CICIDS2017` (`labels.py`).
+- Віддає: `evaluate_on(features, spec, detector, threshold, victim=None) -> dict` із полями
+  `top1_accuracy`, `top3_accuracy`, `localized_windows`; `labels.EXCLUDED_CICIDS2017`; колонку
+  `excluded` int8 у таблиці ознак.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_labels.py`:
+
+```python
+def test_excluded_intervals_are_declared_and_do_not_overlap_the_dos_ones():
+    from specad.labels import EXCLUDED_CICIDS2017
+
+    assert set(EXCLUDED_CICIDS2017) == {"wednesday", "friday"}
+    for day, intervals in EXCLUDED_CICIDS2017.items():
+        windows = pd.DataFrame(
+            {
+                "window_id": np.arange(2880, dtype=np.int32),
+                "win_start_ts": ts_of("2017-07-05 00:00", -3.0) + DT * np.arange(2880),
+            }
+        )
+        dos = label_windows(windows, CICIDS2017[day], dt=DT, tz_offset_hours=-3.0)
+        other = label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0)
+        assert other.sum() > 0, day
+        # вікно не може бути одночасно DoS-атакою і виключеним: інакше ми б самі себе
+        # позбавили частини позитивних прикладів
+        assert not np.any((dos == 1) & (other == 1)), day
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_evaluate_on_reports_localization_when_the_victim_is_known():
+    # без цього твердження новизни про локалізацію жертви не мало б жодного числа
+    from specad.pipeline import compute_feature_table, inject_many
+    from specad.injection import config_for
+
+    edges, windows = background(60)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=200, victim=VICTIM)
+    attacked_edges, attacked_windows, labels = inject_many(edges, windows, cfg, positions=[40, 50])
+    attacked = compute_feature_table(attacked_edges, attacked_windows, labels=labels)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(clean, spec)
+    metrics = evaluate_on(attacked, spec, det, thr, victim=VICTIM)
+    assert metrics["localized_windows"] >= 1
+    assert metrics["top1_accuracy"] == 1.0
+    assert metrics["top3_accuracy"] == 1.0
+    # без жертви полів локалізації немає зовсім, а не NaN
+    assert "top1_accuracy" not in evaluate_on(attacked, spec, det, thr)
+
+
+def test_evaluate_on_drops_excluded_windows_from_the_metrics():
+    # чужі атаки в тому самому захопленні не повинні рахуватися хибними тривогами
+    features = normal_features(600)
+    features.loc[100:109, "lambda1_bin"] = 50.0  # сторонній інцидент, не наш клас атак
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features.assign(lambda1_bin=normal_features(600)["lambda1_bin"]), spec)
+    with_them = evaluate_on(features, spec, det, thr)
+    features["excluded"] = 0
+    features.loc[100:109, "excluded"] = 1
+    without_them = evaluate_on(features, spec, det, thr)
+    assert with_them["fp"] > without_them["fp"]
+    assert without_them["fpr"] < with_them["fpr"]
+```
+
+Додати в `tests/test_run_experiments_cli.py` у кінець тесту E2:
+
+```python
+    assert {"top1_accuracy", "top3_accuracy", "localized_windows"} <= set(table.columns)
+    assert table["top1_accuracy"].iloc[0] == 1.0
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_labels.py tests/test_experiments.py tests/test_run_experiments_cli.py -q
+```
+
+Очікується: `ImportError` для `EXCLUDED_CICIDS2017`, `TypeError` про зайвий аргумент `victim`
+і відсутня колонка в CSV для E2.
+
+- [ ] **Крок 3: Додати виключені інтервали в `src/specad/labels.py`**
+
+Після визначення `CICIDS2017`:
+
+```python
+EXCLUDED_CICIDS2017: dict[str, tuple[AttackInterval, ...]] = {
+    "wednesday": (
+        AttackInterval("Heartbleed", "2017-07-05 15:12", "2017-07-05 15:32", "192.168.10.51"),
+    ),
+    "friday": (
+        AttackInterval("Botnet ARES", "2017-07-07 10:02", "2017-07-07 11:02", "192.168.10.15"),
+        AttackInterval("PortScan", "2017-07-07 13:55", "2017-07-07 15:29", "192.168.10.50"),
+    ),
+}
+"""Атаки в тих самих захопленнях, які не належать до класу DDoS/DoS.
+
+Такі вікна не можна рахувати ні атакою (вони поза межами роботи), ні нормою: у них справді
+є атакуючий трафік, і він роздував би частку хибних тривог. Тому в оцінюванні вони
+відкидаються. Інтервали, як і в CICIDS2017, підлягають звірці з документацією датасету.
+"""
+```
+
+- [ ] **Крок 4: Оновити `evaluate_on` у `src/specad/experiments.py`**
+
+```python
+def evaluate_on(
+    features: pd.DataFrame,
+    spec: DetectorSpec,
+    detector,
+    threshold: float,
+    victim: int | None = None,
+) -> dict:
+    """Метрики детектора на таблиці ознак із колонкою label.
+
+    Оцінки рахуються на всьому ряді (EWMA причинне), а вже потім вікна з колонкою
+    excluded == 1 відкидаються з метрик: це атаки іншого класу в тому самому захопленні,
+    які не можна рахувати ні атакою, ні нормою.
+
+    Якщо передано victim, додаються точність локалізації top-1 і top-3 — саме звідси
+    беруться числа для твердження новизни про локалізацію жертви. Маска — атаковані вікна,
+    у яких детектор підняв тривогу: локалізувати жертву у пропущеному вікні сенсу не має.
+    """
+    X = features[list(spec.columns)].to_numpy(dtype=np.float64)
+    scores = detector.score(X)
+    y_pred = alarms(scores, threshold).astype(int)
+    y_true = features["label"].to_numpy().astype(int)
+    keep = (
+        features["excluded"].to_numpy() == 0
+        if "excluded" in features.columns
+        else np.ones(len(features), dtype=bool)
+    )
+    out = window_metrics(y_true[keep], y_pred[keep], scores[keep])
+    out.update(detection_delay(y_true, y_pred))
+    out["detector"] = spec.name
+    out["threshold"] = float(threshold)
+    if victim is not None and "victim_top1" in features.columns:
+        located = localization_accuracy(
+            np.full(len(features), victim, dtype=np.uint32),
+            features["victim_top1"].to_numpy(),
+            list(features["victim_top3"]),
+            (y_pred == 1) & (y_true == 1) & keep,
+        )
+        out["top1_accuracy"] = located["top1_accuracy"]
+        out["top3_accuracy"] = located["top3_accuracy"]
+        out["localized_windows"] = located["n_windows"]
+    return out
+```
+
+Імпорт на початку модуля доповнюється:
+
+```python
+from .evaluate import detection_delay, localization_accuracy, window_metrics
+```
+
+А в `sensitivity_table` виклик отримує жертву:
+
+```python
+                metrics = evaluate_on(features, spec, det, thr, victim=victim)
+```
+
+- [ ] **Крок 5: Додати колонку `excluded` у `scripts/compute_features.py`**
+
+Імпорт доповнюється:
+
+```python
+from specad.labels import CICIDS2017, EXCLUDED_CICIDS2017, label_windows  # noqa: E402
+```
+
+У гілці реальної розмітки:
+
+```python
+    elif args.day in CICIDS2017:
+        labels = label_windows(windows, CICIDS2017[args.day], args.dt, args.tz_offset)
+        excluded = label_windows(
+            windows, EXCLUDED_CICIDS2017[args.day], args.dt, args.tz_offset
+        )
+        meta = {"scenario": f"real:{args.day}", "n_bots": 0, "volume_ratio": 0.0}
+```
+
+а після побудови таблиці, перед записом:
+
+```python
+    table = compute_feature_table(edges, windows, weight=args.weight, labels=labels, meta=meta)
+    table["excluded"] = excluded if excluded is not None else np.int8(0)
+```
+
+де `excluded = None` ініціалізується поряд з `labels = None`, а `import numpy as np` додається до
+імпортів скрипта.
+
+- [ ] **Крок 6: Передати жертву в E2 у `scripts/run_experiments.py`**
+
+```python
+            rows.append(evaluate_on(attacked, spec, det, thr, victim=ip_to_int(args.victim)))
+```
+
+- [ ] **Крок 7: Запустити тести**
+
+```bash
+.venv/bin/pytest -q -W error
+```
+
+Очікується: уся збірка проходить без попереджень.
+
+- [ ] **Крок 8: Коміт**
+
+```bash
+git add src/specad/experiments.py src/specad/labels.py scripts/compute_features.py scripts/run_experiments.py tests/
+git commit -m "Локалізація жертви потрапляє в результати, чужі атаки відкидаються" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
