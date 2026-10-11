@@ -25,8 +25,11 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
     """
     A_bin, nodes = build_adjacency(edges, weight="bin")
     A_w, _ = build_adjacency(edges, weight=weight)
-    lam1_bin, v1 = spectral.principal_eigenpair(A_bin)
-    vals = spectral.top_eigenvalues(A_bin, k=2)
+    # один розклад A_bin на λ₁, v₁ і λ₂: два незалежні виклики давали б λ₁ у ознаці
+    # й λ₁ у проміжку, що відрізняються на похибку методу, і розкладали б матрицю двічі
+    vals, vecs = spectral.top_eigenpairs(A_bin, k=2)
+    lam1_bin = float(vals[0])
+    v1 = vecs[:, 0] if A_bin.shape[0] else np.zeros(0)
     if v1.size:
         # стабільний порядок: компоненти v₁ у зірці відрізняються на ~1e-17, тому
         # нестабільне сортування давало б різний top3 на різних збірках BLAS
@@ -35,7 +38,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
     else:
         top3 = []
     return {
-        "lambda1_bin": float(lam1_bin),
+        "lambda1_bin": lam1_bin,
         "lambda1_w": float(spectral.top_eigenvalues(A_w, k=1)[0]),
         "gap_bin": float(vals[0] - vals[1]),
         "ipr_v1": spectral.ipr(v1),

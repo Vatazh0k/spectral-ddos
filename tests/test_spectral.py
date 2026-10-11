@@ -105,5 +105,21 @@ def test_degenerate_graphs_give_zeros_instead_of_raising():
     single = sp.csr_matrix((1, 1))
     assert spectral.top_eigenvalues(empty, k=2).tolist() == [0.0, 0.0]
     assert spectral.principal_eigenpair(empty)[0] == 0.0
+    for graph in (empty, single):
+        # один вузол без ребер не має віддавати власний вектор: ipr дав би 1.0
+        vals, vecs = spectral.top_eigenpairs(graph, k=2)
+        assert vals.tolist() == [0.0, 0.0] and vecs.shape == (graph.shape[0], 2) and not vecs.any()
     assert spectral.lambda2_normalized_laplacian(single) == 0.0
     assert spectral.ipr(np.zeros(0)) == 0.0
+
+
+def test_top_eigenpairs_returns_values_and_vectors_consistently():
+    # один розклад замість двох: λ₁ у gap і λ₁ окремо мусять бути тим самим числом
+    A = star(300)
+    vals, vecs = spectral.top_eigenpairs(A, k=2)
+    assert vals.shape == (2,) and vecs.shape == (A.shape[0], 2)
+    assert np.isclose(vals[0], np.sqrt(300), rtol=1e-6)
+    assert np.isclose(vals[1], 0.0, atol=1e-6)
+    assert np.isclose(np.linalg.norm(vecs[:, 0]), 1.0)
+    # вектор справді власний: A v = λ v
+    assert np.allclose(A @ vecs[:, 0], vals[0] * vecs[:, 0], atol=1e-6)

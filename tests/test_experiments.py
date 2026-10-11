@@ -228,3 +228,12 @@ def test_intensity_axis_is_swept():
     )
     assert sorted(table["volume_ratio"].unique()) == [0.2, 2.0]
     assert len(table) == 2 * len(DETECTOR_SPECS)
+
+
+def test_cost_table_takes_the_best_of_several_runs():
+    edges, _ = background(5)
+    table = cost_table(edges, weight="log", repeats=3)
+    assert len(table) == 5
+    assert (table["seconds"] > 0).all()
+    # найкраще з трьох не може бути гіршим за одне необігріте вимірювання
+    assert table["seconds"].max() < 1.0

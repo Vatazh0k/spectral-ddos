@@ -2,6 +2,7 @@
 import numpy as np
 import pandas as pd
 
+from specad import spectral
 from specad.features import FEATURE_NAMES, window_features
 from specad.ipaddr import ip_to_int
 
@@ -85,3 +86,24 @@ def test_victim_top3_order_is_stable():
     assert first == second
     assert first[0] == ip_to_int(VICTIM)
     assert first[1:] == sorted(first[1:])  # серед рівних за |v₁| ботів порядок за адресою
+
+
+def test_lambda1_and_gap_come_from_the_same_decomposition():
+    f = window_features(star_edges(300))
+    # gap = λ₁ − λ₂, а λ₂ зірки дорівнює нулю, тож обидва числа мусять збігатися точно
+    assert f["gap_bin"] == f["lambda1_bin"]
+
+
+def test_window_features_decomposes_the_binary_adjacency_once(monkeypatch):
+    # збіг чисел цього не доводить: на зірці обидва розклади дають однаково точний
+    # результат, тож рахуємо самі виклики eigsh на матриці з одиничними вагами
+    real = spectral.eigsh
+    on_binary: list[bool] = []
+
+    def counting(A, *args, **kwargs):
+        on_binary.append(bool(np.all(A.data == 1.0)))
+        return real(A, *args, **kwargs)
+
+    monkeypatch.setattr(spectral, "eigsh", counting)
+    window_features(star_edges(300, packets=5))  # 301 вершина > DENSE_LIMIT; ваги log ≠ 1
+    assert sum(on_binary) == 1

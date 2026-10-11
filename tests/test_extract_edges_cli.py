@@ -3,6 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import dpkt
 import pandas as pd
 import pyarrow.parquet as pq
 
@@ -132,3 +133,15 @@ def test_sample_run_does_not_overwrite_a_full_day(tmp_path):
     ).returncode == 0
     names = sorted(path.name for path in (out / "edges").iterdir())
     assert names == ["monday_w30.parquet", "monday_w30_sample1.parquet"]
+
+
+def test_non_ethernet_capture_fails_with_a_clear_message(tmp_path):
+    pcap = tmp_path / "raw.pcap"
+    with open(pcap, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh, linktype=dpkt.pcap.DLT_RAW)
+        writer.writepkt(b"\x45\x00\x00\x14" + b"\x00" * 16, ts=1.0)
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert "Ethernet" in proc.stderr
+    assert "Traceback" not in proc.stderr

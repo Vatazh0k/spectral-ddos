@@ -53,6 +53,33 @@ def top_eigenvalues(A: sp.spmatrix, k: int = 2) -> np.ndarray:
     return out
 
 
+def top_eigenpairs(A: sp.spmatrix, k: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """k найбільших власних значень і відповідні вектори, значення за спаданням.
+
+    Один розклад замість двох: інакше λ₁ окремо і λ₁ усередині спектрального проміжку
+    приходять із різних викликів і можуть відрізнятися на похибку методу, а матриця
+    розкладається двічі. Для нуля чи однієї вершини повертає нулі
+    (як і principal_eigenpair): вектор єдиної вершини без ребер не можна віддавати
+    як власний, бо ipr дав би на порожньому вікні 1.0.
+    """
+    n = A.shape[0]
+    if n <= 1:
+        return np.zeros(k), np.zeros((n, k))
+    if n <= DENSE_LIMIT or k >= n - 1:
+        vals, vecs = np.linalg.eigh(A.toarray().astype(np.float64))
+        vals, vecs = vals[::-1], vecs[:, ::-1]
+    else:
+        vals, vecs = eigsh(A.astype(np.float64), k=k, which="LA", v0=_start_vector(n))
+        order = np.argsort(vals)[::-1]
+        vals, vecs = vals[order], vecs[:, order]
+    out_vals = np.zeros(k)
+    out_vecs = np.zeros((n, k))
+    m = min(k, vals.size)
+    out_vals[:m] = vals[:m]
+    out_vecs[:, :m] = vecs[:, :m]
+    return out_vals, out_vecs
+
+
 def principal_eigenpair(A: sp.spmatrix) -> tuple[float, np.ndarray]:
     """(λ₁, v₁): найбільше власне значення та його власний вектор з ‖v₁‖₂ = 1."""
     n = A.shape[0]

@@ -66,6 +66,9 @@ def main() -> None:
         first = next(records)
     except StopIteration:
         raise SystemExit("у файлі немає IPv4-пакетів")
+    except ValueError as exc:
+        # не-Ethernet захоплення: повідомлення з io_pcap уже пояснює причину
+        raise SystemExit(str(exc))
     ts0 = first[0]
     records = itertools.chain([first], records)
 

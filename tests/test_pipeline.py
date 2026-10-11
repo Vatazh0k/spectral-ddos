@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from specad.features import FEATURE_NAMES
 from specad.injection import config_for
@@ -201,3 +202,38 @@ def test_real_labelling_requires_a_measured_offset(tmp_path):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     # зсув вимірюють, а не вгадують, тож без нього розмітка реального дня не робиться
     assert proc.returncode == 2 and "--tz-offset" in proc.stderr
+
+
+def test_label_length_mismatch_is_rejected():
+    edges, windows = background(5)
+    with pytest.raises(ValueError, match="міток"):
+        compute_feature_table(edges, windows, labels=np.zeros(3, dtype=np.int8))
+
+
+def test_victim_top3_is_stored_as_a_list_column(tmp_path):
+    edges, windows = background(3)
+    path = tmp_path / "f.parquet"
+    compute_feature_table(edges, windows).to_parquet(path, index=False)
+    import pyarrow.parquet as pq
+
+    field = pq.read_schema(path).field("victim_top3")
+    assert str(field.type) == "list<element: int64>"
+
+
+def test_injection_run_on_a_dataset_day_does_not_need_a_tz_offset(tmp_path):
+    # зсув потрібен лише для розмітки реальних атак; інжекція його не використовує
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    out_path = tmp_path / "f.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path), "--out", str(out_path),
+        "--day", "friday", "--inject", "S1", "--n-bots", "50", "--positions", "2",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_parquet(out_path)
+    assert (table["scenario"] == "S1").all() and table["label"].sum() == 2
+    assert np.isnan(table["tz_offset"]).all()

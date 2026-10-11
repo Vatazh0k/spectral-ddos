@@ -206,3 +206,74 @@ def test_excluded_intervals_are_declared_and_do_not_overlap_the_dos_ones():
         # вікно не може бути одночасно DoS-атакою і виключеним: інакше ми б самі себе
         # позбавили частини позитивних прикладів
         assert not np.any((dos == 1) & (other == 1)), day
+
+
+def test_estimate_tz_offset_rejects_a_candidate_with_almost_no_coverage():
+    from specad.labels import estimate_tz_offset
+
+    # інтервал на 20 хвилин при вікні 30 с мусить покривати близько 40 вікон; кандидат,
+    # у якого розмічене одне вікно з піком, не може перемогти лише через високе відношення
+    true_offset = -3.0
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:20", VICTIM),)
+    n = 200
+    base = ts_of("2017-07-05 09:30", true_offset)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+            "packets": np.full(n, 10, dtype=np.int64),
+        }
+    )
+    attacked = (windows["win_start_ts"] >= ts_of("2017-07-05 10:00", true_offset)) & (
+        windows["win_start_ts"] < ts_of("2017-07-05 10:20", true_offset)
+    )
+    v, other = ip_to_int(VICTIM), ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": windows["window_id"].to_numpy(),
+            "ip_a": np.full(n, min(v, other), dtype=np.uint32),
+            "ip_b": np.full(n, max(v, other), dtype=np.uint32),
+            "packets": np.where(attacked, 5000, 10).astype(np.int32),
+        }
+    )
+    best, scan = estimate_tz_offset(edges, windows, intervals, dt=DT)
+    assert np.isclose(best, true_offset)
+    # кандидати з майже нульовим покриттям узагалі не розглядаються
+    assert (scan.loc[scan["ratio"] > 0, "labelled_windows"] >= 20).all()
+
+
+def test_estimate_tz_offset_is_not_won_by_a_single_spike_window():
+    from specad.labels import estimate_tz_offset
+
+    # атака займає останні 40 вікон ряду, а найбільше трафіку (пік) припадає на останнє.
+    # Кандидат із зсувом −3.325 год розмічає лише це одне вікно: його відношення
+    # (≈66) вище за відношення справжнього зсуву (≈17), тож без перевірки покриття
+    # він би переміг, хоча розмітка майже порожня
+    true_offset = -3.0
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:20", VICTIM),)
+    n = 100
+    base = ts_of("2017-07-05 09:30", true_offset)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+            "packets": np.full(n, 10, dtype=np.int64),
+        }
+    )
+    rate = np.full(n, 10, dtype=np.int32)
+    rate[60:] = 100
+    rate[-1] = 3000
+    v, other = ip_to_int(VICTIM), ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": windows["window_id"].to_numpy(),
+            "ip_a": np.full(n, min(v, other), dtype=np.uint32),
+            "ip_b": np.full(n, max(v, other), dtype=np.uint32),
+            "packets": rate,
+        }
+    )
+    candidates = np.array([true_offset, -3.325])
+    best, scan = estimate_tz_offset(edges, windows, intervals, dt=DT, candidates=candidates)
+    assert scan["labelled_windows"].tolist() == [40, 1]
+    assert np.isclose(best, true_offset)
+    assert scan.loc[scan["labelled_windows"] == 1, "ratio"].item() == 0.0

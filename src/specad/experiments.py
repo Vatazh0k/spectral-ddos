@@ -27,7 +27,7 @@ from .detectors import (
 )
 from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
-from .injection import config_for
+from .injection import choose_start_windows, config_for
 from .pipeline import compute_feature_table, feature_table_with_injection
 
 
@@ -156,8 +156,6 @@ def sensitivity_table(
     тобто теоретичний і емпіричний пороги виражені в одних одиницях (константа 3.0
     лишається тільки як запасний варіант, якщо спектрального детектора в наборі немає).
     """
-    from .injection import choose_start_windows
-
     clean = compute_feature_table(edges, windows, weight=weight)
     calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
 
@@ -214,18 +212,27 @@ def sensitivity_table(
     return pd.DataFrame(rows)
 
 
-def cost_table(edges: pd.DataFrame, weight: str = "log") -> pd.DataFrame:
-    """E4: час обчислення ознак одного вікна залежно від його розміру."""
+def cost_table(edges: pd.DataFrame, weight: str = "log", repeats: int = 3) -> pd.DataFrame:
+    """E4: час обчислення ознак одного вікна залежно від його розміру.
+
+    Беремо найкраще з repeats вимірювань після одного обігрівального: одиничне необігріте
+    виконання містить витрати на перший дотик до даних, а число подається в роботі як
+    вартість вікна.
+    """
     rows: list[dict] = []
     for wid, group in edges.groupby("window_id"):
-        started = time.perf_counter()
-        feats = window_features(group, weight=weight)
+        feats = window_features(group, weight=weight)  # обігрів
+        best = float("inf")
+        for _ in range(repeats):
+            started = time.perf_counter()
+            window_features(group, weight=weight)
+            best = min(best, time.perf_counter() - started)
         rows.append(
             {
                 "window_id": int(wid),
                 "n_nodes": feats["n_nodes"],
                 "n_edges": feats["n_edges"],
-                "seconds": time.perf_counter() - started,
+                "seconds": best,
             }
         )
     return pd.DataFrame(rows)

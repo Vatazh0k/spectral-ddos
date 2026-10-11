@@ -58,7 +58,7 @@ def main() -> None:
     ap.add_argument("--victim", default="192.168.10.50")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    if args.day in CICIDS2017 and args.tz_offset is None:
+    if args.day in CICIDS2017 and not args.inject and args.tz_offset is None:
         ap.error(
             "--tz-offset обов'язковий разом із --day: зсув вимірюють "
             "(scripts/check_timezone.py), а не вгадують"

@@ -122,8 +122,10 @@ def estimate_tz_offset(
     """Зсув, за якого інтервали атак найкраще накладаються на пік трафіку до жертви.
 
     Для кожного зсуву-кандидата рахується відношення середньої інтенсивності трафіку до
-    жертви у розмічених вікнах до середньої в усіх інших. Повертає (найкращий зсув,
-    таблиця сканування) — таблицю варто показати в роботі як обґрунтування вибору.
+    жертви у розмічених вікнах до середньої в усіх інших. Кандидати, у яких розмічено
+    менше половини очікуваного за тривалістю інтервалів числа вікон, дістають відношення
+    0 і не можуть перемогти. Повертає (найкращий зсув, таблиця сканування) — таблицю
+    варто показати в роботі як обґрунтування вибору.
     """
     if candidates is None:
         candidates = np.arange(-12.0, 12.5, 0.5)
@@ -134,6 +136,11 @@ def estimate_tz_offset(
         .assign(rate=windows["window_id"].map(rate).fillna(0.0).to_numpy(dtype=np.float64))["rate"]
         .to_numpy()
     )
+    # очікуване покриття: сумарна тривалість інтервалів, поділена на довжину вікна.
+    # Кандидат, у якого розмічене одне-два вікна з піком, дасть високе відношення на
+    # майже порожній розмітці, тому такі кандидати не розглядаємо
+    span = sum(_to_unix(iv.end, 0.0) - _to_unix(iv.start, 0.0) for iv in intervals)
+    min_labelled = max(1, int(0.5 * span / dt))
     rows: list[dict] = []
     for offset in candidates:
         labels = label_windows(windows, intervals, dt, float(offset)).astype(bool)
@@ -141,7 +148,7 @@ def estimate_tz_offset(
         outside = series[~labels]
         ratio = (
             float(inside.mean() / outside.mean())
-            if inside.size and outside.size and outside.mean() > 0
+            if inside.size >= min_labelled and outside.size and outside.mean() > 0
             else 0.0
         )
         rows.append(

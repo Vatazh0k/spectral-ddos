@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 import pandas as pd
@@ -105,6 +105,10 @@ def compute_feature_table(
     only_windows обмежує обчислення переліком вікон: інжекція змінює лише кілька вікон
     із тисяч, і перераховувати через це весь день немає потреби.
     """
+    if labels is not None and len(labels) != len(windows):
+        raise ValueError(
+            f"довжина масиву міток ({len(labels)}) не дорівнює кількості вікон ({len(windows)})"
+        )
     empty = edges.iloc[0:0]
     groups = {int(key): group for key, group in edges.groupby("window_id")}
     wanted = None if only_windows is None else {int(w) for w in only_windows}
