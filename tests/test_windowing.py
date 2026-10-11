@@ -89,11 +89,19 @@ def test_n_nodes_counts_only_vertices_of_the_graph():
 
 
 def test_entropies_include_self_loop_packets():
-    # петля ребра не дає, але в розподілах адрес джерела й отримувача присутня
-    _, windows = aggregate([(1000.0, A, A, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
+    # петля ребра не дає, але в розподілах адрес присутня; джерело петлі (C) інше, ніж
+    # у звичайного пакета, інакше тест не ловив би її втрату саме в розподілі джерел
+    _, windows = aggregate([(1000.0, C, C, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
     w = windows.iloc[0]
-    assert np.isclose(w["entropy_src"], 0.0)  # джерело завжди A
-    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі A і B по разу
+    assert np.isclose(w["entropy_src"], 1.0)  # джерела C і A по разу
+    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі C і B по разу
+
+
+def test_packet_length_is_coerced_to_python_int():
+    # numpy-скаляр переповнив би лічильник: два np.int32(2**31 - 1) дають -2
+    big = np.int32(2**31 - 1)
+    _, windows = aggregate([(1000.0, A, B, big), (1001.0, A, B, big)], ts0=TS0, dt=DT)
+    assert windows.iloc[0]["bytes"] == 2 * (2**31 - 1)
 
 
 def test_absurd_time_gap_is_rejected_instead_of_making_millions_of_windows():
