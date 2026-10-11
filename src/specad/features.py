@@ -1,0 +1,40 @@
+"""Збірка вектора спектральних ознак одного вікна та локалізація жертви."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from . import spectral
+from .graph import build_adjacency
+
+FEATURE_NAMES = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+"""Ознаки, які бачить спектральний детектор (решта полів — контекст і метадані)."""
+
+
+def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
+    """Ознаки одного вікна за його агрегатами ребер.
+
+    weight задає схему ваг для lambda1_w; структурні ознаки завжди рахуються на A_bin.
+    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁.
+    """
+    A_bin, nodes = build_adjacency(edges, weight="bin")
+    A_w, _ = build_adjacency(edges, weight=weight)
+    lam1_bin, v1 = spectral.principal_eigenpair(A_bin)
+    vals = spectral.top_eigenvalues(A_bin, k=2)
+    if v1.size:
+        order = np.argsort(-np.abs(v1))[:3]
+        top3 = [int(nodes[i]) for i in order]
+    else:
+        top3 = []
+    return {
+        "lambda1_bin": float(lam1_bin),
+        "lambda1_w": float(spectral.top_eigenvalues(A_w, k=1)[0]),
+        "gap_bin": float(vals[0] - vals[1]),
+        "ipr_v1": spectral.ipr(v1),
+        "lambda2_lsym": spectral.lambda2_normalized_laplacian(A_bin),
+        "n_nodes": int(A_bin.shape[0]),
+        "n_edges": int(len(edges)),
+        "victim_top1": top3[0] if top3 else 0,
+        "victim_top3": top3,
+    }

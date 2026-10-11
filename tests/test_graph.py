@@ -1,0 +1,56 @@
+"""Побудова матриці суміжності з агрегатів ребер вікна."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from specad.graph import build_adjacency, edge_weights
+from specad.ipaddr import int_to_ip, ip_to_int
+
+
+def edges(rows):
+    """rows: список (ip_a, ip_b, packets). Кінці подаються рядками для читабельності."""
+    return pd.DataFrame(
+        {
+            "ip_a": np.array([ip_to_int(a) for a, _, _ in rows], dtype=np.uint32),
+            "ip_b": np.array([ip_to_int(b) for _, b, _ in rows], dtype=np.uint32),
+            "packets": np.array([p for _, _, p in rows], dtype=np.int32),
+        }
+    )
+
+
+def test_ip_roundtrip():
+    assert ip_to_int("192.168.10.50") == 3232238130
+    assert int_to_ip(3232238130) == "192.168.10.50"
+
+
+def test_adjacency_is_symmetric_and_nodes_are_sorted():
+    A, nodes = build_adjacency(edges([("10.0.0.2", "10.0.0.1", 5), ("10.0.0.1", "10.0.0.3", 7)]))
+    assert nodes.tolist() == [ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2"), ip_to_int("10.0.0.3")]
+    dense = A.toarray()
+    assert np.allclose(dense, dense.T)
+    assert dense[0, 1] == 1.0 and dense[0, 2] == 1.0 and dense[1, 2] == 0.0
+
+
+def test_weight_schemes():
+    packets = np.array([1, 9, 99], dtype=np.int32)
+    assert edge_weights(packets, "bin").tolist() == [1.0, 1.0, 1.0]
+    assert np.allclose(edge_weights(packets, "log"), np.log1p([1.0, 9.0, 99.0]))
+    assert edge_weights(packets, "raw").tolist() == [1.0, 9.0, 99.0]
+    with pytest.raises(ValueError):
+        edge_weights(packets, "sqrt")
+
+
+def test_weighted_adjacency_uses_packets():
+    A, nodes = build_adjacency(edges([("10.0.0.1", "10.0.0.2", 9)]), weight="log")
+    assert np.isclose(A.toarray()[0, 1], np.log1p(9.0))
+
+
+def test_self_loops_are_dropped():
+    A, nodes = build_adjacency(edges([("10.0.0.1", "10.0.0.1", 4), ("10.0.0.1", "10.0.0.2", 1)]))
+    assert A.diagonal().tolist() == [0.0, 0.0]
+    assert A.nnz == 2
+
+
+def test_empty_window_gives_empty_matrix():
+    A, nodes = build_adjacency(edges([]))
+    assert A.shape == (0, 0) and nodes.size == 0
