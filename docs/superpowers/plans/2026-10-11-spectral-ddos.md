@@ -3096,6 +3096,7 @@ import numpy as np
 import pandas as pd
 
 from specad.detectors import MAD_SCALE, SPECTRAL_COLUMNS, VOLUME_COLUMNS, time_split
+from specad.pipeline import compute_feature_table
 from specad.experiments import (
     DETECTOR_SPECS,
     DetectorSpec,
@@ -3194,6 +3195,7 @@ def test_sensitivity_table_has_a_row_per_scenario_bots_and_detector():
         victim=VICTIM,
         n_positions=3,
         weight="log",
+        seeds=(0,),  # цей тест перевіряє форму таблиці, а не повтори за seed-ами
     )
     assert len(table) == 2 * 2 * len(DETECTOR_SPECS)
     assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr", "n_star"}
@@ -3212,6 +3214,7 @@ def test_s3_is_swept_as_a_single_source_scenario():
         victim=VICTIM,
         n_positions=3,
         weight="log",
+        seeds=(0,),
     )
     assert table["n_bots"].unique().tolist() == [1]
     assert len(table) == len(DETECTOR_SPECS)
@@ -3474,7 +3477,7 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E1.csv")
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
-    assert len(table) == 2 * 2 * 4
+    assert len(table) == 2 * 2 * 4 * 2  # два seed-и у команді вище
     assert table["dt_label"].unique().tolist() == [30]
     assert (tmp_path / "figures" / "E1.pdf").exists()
 
@@ -4337,6 +4340,7 @@ def test_volume_and_entropy_baselines_see_the_attack():
         victim=VICTIM,
         n_positions=5,
         weight="log",
+        seeds=(0,),  # один рядок на детектор, щоб індекс був унікальним
     )
     recall = table.set_index("detector")["recall"]
     assert recall["D1"] > 0.8
@@ -4873,8 +4877,11 @@ def test_sensitivity_table_reports_seeds_and_held_out_fpr():
     assert sorted(table["seed"].unique()) == [0, 1]
     assert len(table) == 2 * len(DETECTOR_SPECS)
     assert (table["fpr_heldout"] <= 0.05).all()
-    # k для N* узято з порога D1, а не з константи 3.0
-    assert table["k_from_threshold"].iloc[0] != 3.0
+    # k для N* — це сам поріг D1, а не константа; на сталій фікстурі обидва дорівнюють
+    # нулю, тому порівнюємо з порогом, а не з «не 3.0»
+    clean = compute_feature_table(edges, windows)
+    _, threshold = calibrate(clean, DETECTOR_SPECS[0])
+    assert table["k_from_threshold"].iloc[0] == threshold
 
 
 def test_intensity_axis_is_swept():
@@ -5109,30 +5116,40 @@ from .pipeline import compute_feature_table, feature_table_with_injection
 
 ```python
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
-    """Криві recall(N) по сценаріях: середнє по seed-ах зі смугою мінімум–максимум.
+    """Криві recall(N): стовпець на сценарій, рядок на інтенсивність.
 
-    Смуга потрібна, бо при 20 позиціях біноміальна похибка recall досягає ±11 в. п., і
-    одинична крива виглядала б точнішою, ніж вона є.
+    Середнє по seed-ах зі смугою мінімум–максимум: при 20 позиціях біноміальна похибка
+    recall досягає ±11 в. п., тож одинична крива виглядала б точнішою, ніж вона є.
+    Інтенсивності розведені по рядках, а не змішані в одну криву: це різні експерименти.
     """
     scenarios = sorted(table["scenario"].unique())
-    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4), squeeze=False)
-    for ax, scenario in zip(axes[0], scenarios):
-        part = table[table["scenario"] == scenario]
-        for detector in sorted(part["detector"].unique()):
-            sub = part[part["detector"] == detector]
-            stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
-            ax.plot(stats.index, stats["mean"], marker="o", label=detector)
-            if sub["seed"].nunique() > 1:
-                ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
-        n_star = float(part["n_star"].iloc[0])
-        if n_star > 0:
-            ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
-        ax.set_xscale("log")
-        ax.set_xlabel("кількість джерел N")
-        ax.set_ylabel("recall")
-        ax.set_title(f"сценарій {scenario}")
-        ax.set_ylim(-0.05, 1.05)
-        ax.legend(fontsize=8)
+    ratios = sorted(table["volume_ratio"].unique())
+    fig, axes = plt.subplots(
+        len(ratios),
+        len(scenarios),
+        figsize=(5 * len(scenarios), 4 * len(ratios)),
+        squeeze=False,
+    )
+    for row, ratio in enumerate(ratios):
+        for col, scenario in enumerate(scenarios):
+            ax = axes[row][col]
+            part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+            for detector in sorted(part["detector"].unique()):
+                sub = part[part["detector"] == detector]
+                stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
+                ax.plot(stats.index, stats["mean"], marker="o", label=detector)
+                if sub["seed"].nunique() > 1:
+                    ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
+            if len(part):
+                n_star = float(part["n_star"].iloc[0])
+                if n_star > 0:
+                    ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+            ax.set_xscale("log")
+            ax.set_xlabel("кількість джерел N")
+            ax.set_ylabel("recall")
+            ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+            ax.set_ylim(-0.05, 1.05)
+            ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
