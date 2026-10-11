@@ -34,7 +34,7 @@ def background(n_windows: int = 12) -> tuple[pd.DataFrame, pd.DataFrame]:
             "n_nodes": np.full(n_windows, 4, dtype=np.int32),
             "n_edges": np.full(n_windows, 3, dtype=np.int32),
             "entropy_src": np.full(n_windows, 1.5),
-            "entropy_dst": np.full(n_windows, 1.5),
+            "entropy_dst": np.full(n_windows, 1.2),  # відрізняється від src навмисне
             "late_packets": np.zeros(n_windows, dtype=np.int32),
         }
     )
@@ -42,9 +42,10 @@ def background(n_windows: int = 12) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def test_median_window_packets_ignores_empty_windows():
-    _, windows = background(4)
-    windows.loc[0, "packets"] = 0
-    assert median_window_packets(windows) == 300.0
+    _, windows = background(5)
+    windows["packets"] = [0, 100, 200, 300, 1000]
+    # медіана непорожніх — 250: із нулем вийшло б 200, із середнім 400, із максимумом 1000
+    assert median_window_packets(windows) == 250.0
 
 
 def test_feature_table_has_one_row_per_window_with_all_columns():
@@ -88,6 +89,34 @@ def test_empty_window_produces_zero_features():
     edges = edges[edges["window_id"] != 1]
     table = compute_feature_table(edges, windows)
     assert table.loc[1, "lambda1_bin"] == 0.0 and table.loc[1, "n_nodes"] == 0
+    assert table.loc[1, "n_edges"] == 0  # з підсумку вікна тут було б 3
+
+
+def test_weight_scheme_reaches_the_weighted_feature():
+    # на цьому тримається абляція E3: якби weight ігнорувався, вона порівнювала б
+    # три однакові набори ознак
+    edges, windows = background()
+    log_table = compute_feature_table(edges, windows, weight="log")
+    raw_table = compute_feature_table(edges, windows, weight="raw")
+    assert log_table["weight"].iloc[0] == "log" and raw_table["weight"].iloc[0] == "raw"
+    assert raw_table["lambda1_w"].iloc[0] > 10 * log_table["lambda1_w"].iloc[0]
+    assert np.isclose(log_table["lambda1_bin"].iloc[0], raw_table["lambda1_bin"].iloc[0])
+
+
+def test_longer_attack_labels_every_affected_window():
+    edges, windows = background()
+    cfg = config_for("S1", n_bots=50, victim=VICTIM, duration=3)
+    _, labels = inject_many(edges, windows, cfg, positions=[2])
+    assert labels.tolist() == [0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+
+
+def test_feature_table_dtypes_match_the_contract():
+    edges, windows = background(3)
+    table = compute_feature_table(edges, windows, labels=np.zeros(3, dtype=np.int8))
+    assert str(table["window_id"].dtype) == "int32"
+    assert str(table["victim_top1"].dtype) == "uint32"
+    assert str(table["label"].dtype) == "int8"
+    assert str(table["n_nodes"].dtype) == "int32" and str(table["n_edges"].dtype) == "int32"
 
 
 def test_cli_writes_feature_parquet(tmp_path):

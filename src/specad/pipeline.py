@@ -15,6 +15,16 @@ import pandas as pd
 from .features import window_features
 from .injection import InjectionConfig, inject
 
+FEATURE_DTYPES = {
+    "window_id": "int32",
+    "n_nodes": "int32",
+    "n_edges": "int32",
+    "victim_top1": "uint32",
+    "label": "int8",
+    "n_bots": "int32",
+}
+"""Колонки, які pandas інакше вивів би як int64; решта — float64, рядки або списки."""
+
 
 def median_window_packets(windows: pd.DataFrame) -> float:
     """Медіана пакетів на непорожнє вікно — масштаб для volume_ratio інжекції."""
@@ -77,4 +87,6 @@ def compute_feature_table(
         if meta:
             row.update(meta)
         rows.append(row)
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
