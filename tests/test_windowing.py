@@ -84,6 +84,20 @@ def test_self_loop_packets_make_no_edge_but_count_in_the_window():
     assert w["n_nodes"] == 2 and w["n_edges"] == 1
 
 
+def test_window_table_dtypes_match_the_data_contract():
+    _, windows = aggregate([(1000.0, A, B, 10)], ts0=TS0, dt=DT)
+    for column in ("window_id", "n_nodes", "n_edges", "late_packets", "self_loop_packets"):
+        assert str(windows[column].dtype) == "int32", column
+    assert str(windows["packets"].dtype) == "int64"
+    assert str(windows["win_start_ts"].dtype) == "float64"
+
+
+def test_entropy_of_a_single_source_is_positive_zero():
+    _, windows = aggregate([(1000.0, A, B, 10)], ts0=TS0, dt=DT)
+    entropy = windows.iloc[0]["entropy_src"]
+    assert entropy == 0.0 and not np.signbit(entropy)
+
+
 def test_iterator_yields_one_pair_per_window():
     out = list(iter_window_aggregates([(1000.0, A, B, 1), (1012.0, A, C, 1)], TS0, DT))
     assert [summary["window_id"] for _, summary in out] == [0, 1]

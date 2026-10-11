@@ -13,18 +13,21 @@ from typing import Iterable, Iterator
 import numpy as np
 import pandas as pd
 
-WINDOW_COLUMNS = (
-    "window_id",
-    "win_start_ts",
-    "packets",
-    "bytes",
-    "n_nodes",
-    "n_edges",
-    "entropy_src",
-    "entropy_dst",
-    "late_packets",
-    "self_loop_packets",
-)
+WINDOW_DTYPES = {
+    "window_id": "int32",
+    "win_start_ts": "float64",
+    "packets": "int64",
+    "bytes": "int64",
+    "n_nodes": "int32",
+    "n_edges": "int32",
+    "entropy_src": "float64",
+    "entropy_dst": "float64",
+    "late_packets": "int32",
+    "self_loop_packets": "int32",
+}
+"""Типи колонок підсумків вікна за контрактом даних (dict зберігає й порядок колонок)."""
+
+WINDOW_COLUMNS = tuple(WINDOW_DTYPES)
 
 
 def shannon_entropy(counts: Iterable[int]) -> float:
@@ -33,7 +36,8 @@ def shannon_entropy(counts: Iterable[int]) -> float:
     if c.size == 0:
         return 0.0
     p = c / c.sum()
-    return float(-(p * np.log2(p)).sum())
+    # додавання нуля прибирає -0.0, яке виходить для розподілу з одного значення
+    return float(-(p * np.log2(p)).sum()) + 0.0
 
 
 def _edges_frame(window_id: int, start_ts: float, edges: dict) -> pd.DataFrame:
@@ -81,7 +85,11 @@ def _summary(
 def iter_window_aggregates(
     records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
 ) -> Iterator[tuple[pd.DataFrame, dict]]:
-    """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми."""
+    """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми.
+
+    ts0 має бути не пізніше за час першого запису, інакше перші вікна дістануть
+    від'ємні номери. Скрипт етапу 1 бере ts0 саме з першого пакета файлу.
+    """
     cur: int | None = None
     edges: dict[tuple[int, int], list[int]] = {}
     src_counts: dict[int, int] = {}
@@ -149,5 +157,5 @@ def aggregate(
         if edge_frames
         else _edges_frame(0, ts0, {})
     )
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
     return edges, windows
