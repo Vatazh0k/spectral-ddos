@@ -858,6 +858,20 @@ def test_self_loop_packets_make_no_edge_but_count_in_the_window():
     assert w["n_nodes"] == 2 and w["n_edges"] == 1
 
 
+def test_window_table_dtypes_match_the_data_contract():
+    _, windows = aggregate([(1000.0, A, B, 10)], ts0=TS0, dt=DT)
+    for column in ("window_id", "n_nodes", "n_edges", "late_packets", "self_loop_packets"):
+        assert str(windows[column].dtype) == "int32", column
+    assert str(windows["packets"].dtype) == "int64"
+    assert str(windows["win_start_ts"].dtype) == "float64"
+
+
+def test_entropy_of_a_single_source_is_positive_zero():
+    _, windows = aggregate([(1000.0, A, B, 10)], ts0=TS0, dt=DT)
+    entropy = windows.iloc[0]["entropy_src"]
+    assert entropy == 0.0 and not np.signbit(entropy)
+
+
 def test_iterator_yields_one_pair_per_window():
     out = list(iter_window_aggregates([(1000.0, A, B, 1), (1012.0, A, C, 1)], TS0, DT))
     assert [summary["window_id"] for _, summary in out] == [0, 1]
@@ -890,18 +904,21 @@ from typing import Iterable, Iterator
 import numpy as np
 import pandas as pd
 
-WINDOW_COLUMNS = (
-    "window_id",
-    "win_start_ts",
-    "packets",
-    "bytes",
-    "n_nodes",
-    "n_edges",
-    "entropy_src",
-    "entropy_dst",
-    "late_packets",
-    "self_loop_packets",
-)
+WINDOW_DTYPES = {
+    "window_id": "int32",
+    "win_start_ts": "float64",
+    "packets": "int64",
+    "bytes": "int64",
+    "n_nodes": "int32",
+    "n_edges": "int32",
+    "entropy_src": "float64",
+    "entropy_dst": "float64",
+    "late_packets": "int32",
+    "self_loop_packets": "int32",
+}
+"""Типи колонок підсумків вікна за контрактом даних (dict зберігає й порядок колонок)."""
+
+WINDOW_COLUMNS = tuple(WINDOW_DTYPES)
 
 
 def shannon_entropy(counts: Iterable[int]) -> float:
@@ -910,7 +927,8 @@ def shannon_entropy(counts: Iterable[int]) -> float:
     if c.size == 0:
         return 0.0
     p = c / c.sum()
-    return float(-(p * np.log2(p)).sum())
+    # додавання нуля прибирає -0.0, яке виходить для розподілу з одного значення
+    return float(-(p * np.log2(p)).sum()) + 0.0
 
 
 def _edges_frame(window_id: int, start_ts: float, edges: dict) -> pd.DataFrame:
@@ -958,7 +976,11 @@ def _summary(
 def iter_window_aggregates(
     records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
 ) -> Iterator[tuple[pd.DataFrame, dict]]:
-    """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми."""
+    """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми.
+
+    ts0 має бути не пізніше за час першого запису, інакше перші вікна дістануть
+    від'ємні номери. Скрипт етапу 1 бере ts0 саме з першого пакета файлу.
+    """
     cur: int | None = None
     edges: dict[tuple[int, int], list[int]] = {}
     src_counts: dict[int, int] = {}
@@ -1026,7 +1048,7 @@ def aggregate(
         if edge_frames
         else _edges_frame(0, ts0, {})
     )
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
     return edges, windows
 ```
 
@@ -1036,7 +1058,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `8 passed`.
+Очікується: `10 passed`.
 
 - [ ] **Крок 5: Коміт**
 
