@@ -1126,7 +1126,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `15 passed`.
+Очікується: `14 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -1519,7 +1519,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
 ```
 
-Очікується: `8 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
+Очікується: `7 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
 
 - [ ] **Крок 6: Коміт**
 
