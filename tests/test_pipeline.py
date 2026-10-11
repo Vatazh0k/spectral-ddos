@@ -60,8 +60,8 @@ def test_feature_table_has_one_row_per_window_with_all_columns():
 def test_injection_raises_lambda1_in_injected_windows_only():
     edges, windows = background()
     cfg = config_for("S1", n_bots=300, victim=VICTIM)
-    injected_edges, labels = inject_many(edges, windows, cfg, positions=[4])
-    table = compute_feature_table(injected_edges, windows, labels=labels)
+    injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions=[4])
+    table = compute_feature_table(injected_edges, injected_windows, labels=labels)
     assert labels.tolist() == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
     attacked = table.loc[table["label"] == 1, "lambda1_bin"].to_numpy()
     clean = table.loc[table["label"] == 0, "lambda1_bin"].to_numpy()
@@ -73,7 +73,7 @@ def test_injection_raises_lambda1_in_injected_windows_only():
 def test_injection_into_several_positions_uses_different_botnets():
     edges, windows = background()
     cfg = config_for("S1", n_bots=20, victim=VICTIM)
-    injected_edges, labels = inject_many(edges, windows, cfg, positions=[2, 7])
+    injected_edges, _, labels = inject_many(edges, windows, cfg, positions=[2, 7])
     assert labels.sum() == 2
     bots_first = set(injected_edges[injected_edges["window_id"] == 2]["ip_a"]) | set(
         injected_edges[injected_edges["window_id"] == 2]["ip_b"]
@@ -106,7 +106,7 @@ def test_weight_scheme_reaches_the_weighted_feature():
 def test_longer_attack_labels_every_affected_window():
     edges, windows = background()
     cfg = config_for("S1", n_bots=50, victim=VICTIM, duration=3)
-    _, labels = inject_many(edges, windows, cfg, positions=[2])
+    _, _, labels = inject_many(edges, windows, cfg, positions=[2])
     assert labels.tolist() == [0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
 
 

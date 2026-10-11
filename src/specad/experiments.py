@@ -133,8 +133,10 @@ def sensitivity_table(
         for n_bots in grid:
             cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, seed=seed)
             positions = choose_start_windows(windows, n_positions, cfg.duration, seed)
-            injected_edges, labels = inject_many(edges, windows, cfg, positions)
-            features = compute_feature_table(injected_edges, windows, weight=weight, labels=labels)
+            injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions)
+            features = compute_feature_table(
+                injected_edges, injected_windows, weight=weight, labels=labels
+            )
             for name, (spec, det, thr) in calibrated.items():
                 metrics = evaluate_on(features, spec, det, thr)
                 rows.append(

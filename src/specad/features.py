@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from . import spectral
-from .graph import build_adjacency
+from .graph import build_adjacency, node_packet_entropy
 
 FEATURE_NAMES = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
 """Ознаки, які бачить спектральний детектор (решта полів — контекст і метадані)."""
@@ -42,6 +42,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
         "lambda2_lsym": spectral.lambda2_normalized_laplacian(A_bin),
         "n_nodes": int(A_bin.shape[0]),
         "n_edges": int(A_bin.nnz // 2),
+        "entropy_nodes": node_packet_entropy(edges),
         "victim_top1": top3[0] if top3 else 0,
         "victim_top3": top3,
     }

@@ -130,3 +130,22 @@ def test_cost_table_measures_per_window_time():
     assert len(table) == 5
     assert set(table.columns) == {"window_id", "n_nodes", "n_edges", "seconds"}
     assert (table["seconds"] > 0).all()
+
+
+def test_volume_and_entropy_baselines_see_the_attack():
+    # S1 за визначенням — випадок, де працює й обсяг. Якщо B1 не бачить флуду, то
+    # доданий обсяг не доходить до таблиці ознак, і все порівняння E1 фіктивне
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S1",),
+        n_bots_grid=(200,),
+        victim=VICTIM,
+        n_positions=5,
+        weight="log",
+    )
+    recall = table.set_index("detector")["recall"]
+    assert recall["D1"] > 0.8
+    assert recall["B1"] > 0.8  # обсяг
+    assert recall["B2"] > 0.8  # ентропія по вузлах

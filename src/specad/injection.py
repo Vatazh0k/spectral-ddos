@@ -90,22 +90,39 @@ def _packets_per_bot(cfg: InjectionConfig, median_packets: float) -> int:
 
 
 def inject(
-    edges: pd.DataFrame, cfg: InjectionConfig, start_window: int, median_packets: float
-) -> pd.DataFrame:
-    """Копія edges із доданими ребрами бот→жертва у вікнах [start_window, +duration)."""
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    start_window: int,
+    median_packets: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Копії ребер і підсумків вікон із доданою атакою у вікнах [start_window, +duration).
+
+    Підсумки вікон оновлюються разом із ребрами: інакше базові методи за обсягом трафіку
+    не побачили б синтетичної атаки взагалі й порівняння зі спектральним методом було б
+    фіктивним. Час початку вікна беремо з таблиці вікон, а не з ребер: вікно без фонових
+    ребер — звичайна річ у реальному дні.
+
+    Ентропії за адресами джерела й отримувача для зачеплених вікон стають NaN: їх не
+    відтворити з симетризованих ребер, і підсовувати замість них фонові значення означало
+    б тихо брехати. Базовий метод за ентропією працює з entropy_nodes, яка рахується з
+    ребер (див. graph.node_packet_entropy).
+    """
     exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
     bots = bot_ips(cfg.n_bots, cfg.seed, exclude)
     per_bot = _packets_per_bot(cfg, median_packets)
     victim = np.uint32(cfg.victim)
+    added_bytes = per_bot * cfg.bytes_per_packet
 
-    ts_by_window = (
-        edges.drop_duplicates("window_id").set_index("window_id")["win_start_ts"].to_dict()
-    )
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    out_windows = windows.copy()
+    index_by_window = {int(w): i for i, w in enumerate(out_windows["window_id"].tolist())}
+
     frames = [edges]
     for offset in range(cfg.duration):
         wid = start_window + offset
         if wid not in ts_by_window:
-            raise ValueError(f"вікна {wid} немає в агрегатах ребер")
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
         a = np.minimum(bots, victim)
         b = np.maximum(bots, victim)
         frames.append(
@@ -116,9 +133,26 @@ def inject(
                     "ip_a": a.astype(np.uint32),
                     "ip_b": b.astype(np.uint32),
                     "packets": np.full(cfg.n_bots, per_bot, dtype=np.int32),
-                    "bytes": np.full(cfg.n_bots, per_bot * cfg.bytes_per_packet, dtype=np.int64),
+                    "bytes": np.full(cfg.n_bots, added_bytes, dtype=np.int64),
                 }
             )
         )
-    out = pd.concat(frames, ignore_index=True)
-    return out.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
+        label = out_windows.index[index_by_window[wid]]  # не позиція, а мітка індексу
+        out_windows.loc[label, "packets"] += cfg.n_bots * per_bot
+        out_windows.loc[label, "bytes"] += cfg.n_bots * added_bytes
+        out_windows.loc[label, "entropy_src"] = np.nan
+        out_windows.loc[label, "entropy_dst"] = np.nan
+
+    out_edges = pd.concat(frames, ignore_index=True)
+    out_edges = out_edges.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
+
+    # n_nodes і n_edges перераховуємо з ребер, а не збільшуємо на n_bots: жертва могла й не
+    # бути вершиною цього вікна (у вікні без фону її там не було), і тоді приріст інший
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        part = out_edges[out_edges["window_id"] == wid]
+        label = out_windows.index[index_by_window[wid]]
+        out_windows.loc[label, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
+        out_windows.loc[label, "n_edges"] = len(part)
+
+    return out_edges, out_windows

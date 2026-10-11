@@ -31,6 +31,26 @@ def background(n_windows: int = 10) -> pd.DataFrame:
     )
 
 
+def windows_for(edges: pd.DataFrame) -> pd.DataFrame:
+    """Підсумки вікон, що відповідають фоновим ребрам із background()."""
+    ids = np.sort(edges["window_id"].unique())
+    n = len(ids)
+    return pd.DataFrame(
+        {
+            "window_id": ids.astype(np.int32),
+            "win_start_ts": 1000.0 + 30.0 * ids,
+            "packets": np.full(n, 100, dtype=np.int64),
+            "bytes": np.full(n, 60000, dtype=np.int64),
+            "n_nodes": np.full(n, 2, dtype=np.int32),
+            "n_edges": np.full(n, 1, dtype=np.int32),
+            "entropy_src": np.full(n, 1.0),
+            "entropy_dst": np.full(n, 1.0),
+            "late_packets": np.zeros(n, dtype=np.int32),
+            "self_loop_packets": np.zeros(n, dtype=np.int32),
+        }
+    )
+
+
 def test_bot_ips_are_unique_and_outside_background():
     exclude = {ip_to_int("198.18.0.7")}
     ips = bot_ips(500, seed=0, exclude=exclude)
@@ -48,7 +68,7 @@ def test_bot_ips_are_reproducible():
 
 def test_inject_adds_one_edge_per_bot_in_each_affected_window():
     cfg = config_for("S1", n_bots=40, victim=VICTIM, duration=2)
-    out = inject(background(), cfg, start_window=3, median_packets=100.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=3, median_packets=100.0)
     added = out[out["ip_a"].isin(bot_ips(40, cfg.seed, set())) | out["ip_b"].isin(bot_ips(40, cfg.seed, set()))]
     assert sorted(added["window_id"].unique().tolist()) == [3, 4]
     assert len(added) == 80
@@ -57,7 +77,7 @@ def test_inject_adds_one_edge_per_bot_in_each_affected_window():
 
 def test_injected_volume_follows_volume_ratio():
     cfg = config_for("S1", n_bots=20, victim=VICTIM, volume_ratio=2.0)
-    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=0, median_packets=100.0)
     extra = out[out["window_id"] == 0]["packets"].sum() - 100
     assert 0.8 * 200 <= extra <= 1.2 * 200
 
@@ -66,7 +86,7 @@ def test_stealth_scenario_adds_little_volume_but_many_nodes():
     # медіана фону тут велика, інакше 200 ботів по одному пакету самі собою дають обсяг
     # більший за 0.2× медіани: менше ніж один пакет на бота не буває
     cfg = config_for("S2", n_bots=200, victim=VICTIM)
-    out = inject(background(), cfg, start_window=0, median_packets=100_000.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=0, median_packets=100_000.0)
     w0 = out[out["window_id"] == 0]
     assert len(w0) == 201
     added = w0["packets"].sum() - 100
@@ -75,7 +95,7 @@ def test_stealth_scenario_adds_little_volume_but_many_nodes():
 
 def test_spoofed_scenario_gives_one_or_two_packets_per_bot():
     cfg = config_for("S4", n_bots=1000, victim=VICTIM)
-    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=0, median_packets=100.0)
     injected = out[(out["window_id"] == 0) & (out["packets"] <= 2)]
     assert len(injected) == 1000
     assert injected["packets"].max() <= 2
@@ -83,7 +103,7 @@ def test_spoofed_scenario_gives_one_or_two_packets_per_bot():
 
 def test_canonical_edge_order_is_preserved():
     cfg = config_for("S1", n_bots=10, victim=VICTIM)
-    out = inject(background(), cfg, start_window=1, median_packets=100.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=1, median_packets=100.0)
     assert (out["ip_a"] < out["ip_b"]).all()
     assert str(out["ip_a"].dtype) == "uint32" and str(out["packets"].dtype) == "int32"
 
@@ -111,7 +131,7 @@ def test_s3_demands_a_single_source():
 def test_packet_cap_of_a_scenario_actually_binds():
     # за медіани 10000 без обмеження вийшло б 5 пакетів на бота, але S4 дозволяє 2
     cfg = config_for("S4", n_bots=1000, victim=VICTIM)
-    out = inject(background(), cfg, start_window=0, median_packets=10_000.0)
+    out, _ = inject(background(), windows_for(background()), cfg, start_window=0, median_packets=10_000.0)
     injected = out[(out["window_id"] == 0) & (out["packets"] != 100)]
     assert len(injected) == 1000
     assert injected["packets"].unique().tolist() == [2]
@@ -132,7 +152,7 @@ def test_bots_never_collide_with_background_addresses():
     )
     edges = pd.concat([background(), extra], ignore_index=True)
     cfg = config_for("S1", n_bots=20, victim=VICTIM)
-    out = inject(edges, cfg, start_window=0, median_packets=100.0)
+    out, _ = inject(edges, windows_for(background()), cfg, start_window=0, median_packets=100.0)
     injected = out[(out["window_id"] == 0) & (out["packets"] != 100) & (out["packets"] != 1)]
     bots = set(injected["ip_a"]) | set(injected["ip_b"])
     assert collider not in bots - {VICTIM}
@@ -142,3 +162,40 @@ def test_choose_start_windows_uses_the_last_usable_window():
     windows = pd.DataFrame({"window_id": np.arange(100, dtype=np.int32)})
     picked = choose_start_windows(windows, n_positions=98, duration=3, seed=0)
     assert max(picked) == 97 and len(picked) == 98
+
+
+def test_injection_updates_the_window_summary():
+    # без цього базові методи за обсягом не бачили б синтетичної атаки взагалі
+    edges_df = background()
+    windows = windows_for(background())
+    cfg = config_for("S1", n_bots=40, victim=VICTIM)
+    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=3, median_packets=100.0)
+    before = windows.loc[windows["window_id"] == 3].iloc[0]
+    after = out_windows.loc[out_windows["window_id"] == 3].iloc[0]
+    added_packets = out_edges[(out_edges["window_id"] == 3) & (out_edges["packets"] != 100)]["packets"].sum()
+    assert after["packets"] == before["packets"] + added_packets
+    assert after["bytes"] > before["bytes"]
+    assert after["n_nodes"] == before["n_nodes"] + cfg.n_bots  # жертва вже була вершиною
+    assert after["n_edges"] == before["n_edges"] + cfg.n_bots
+    # ентропії за адресами після інжекції невідомі, і ми цього не приховуємо
+    assert np.isnan(after["entropy_src"]) and np.isnan(after["entropy_dst"])
+    # неторкнуті вікна лишаються як були
+    untouched = out_windows.loc[out_windows["window_id"] == 4].iloc[0]
+    assert untouched["packets"] == before["packets"]
+    assert not np.isnan(untouched["entropy_src"])
+
+
+def test_injection_into_a_window_without_edges_works():
+    # реальний день має простої, а вікно без фону — це найчистіша зірка
+    edges_df = background()
+    windows = windows_for(background())
+    edges_df = edges_df[edges_df["window_id"] != 5]
+    # підсумок порожнього вікна теж порожній, інакше фікстура суперечила б сама собі
+    windows.loc[windows["window_id"] == 5, ["packets", "bytes", "n_nodes", "n_edges"]] = 0
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=5, median_packets=100.0)
+    injected = out_edges[out_edges["window_id"] == 5]
+    assert len(injected) == 20
+    assert injected["win_start_ts"].unique().tolist() == [windows.loc[5, "win_start_ts"]]
+    assert out_windows.loc[5, "n_edges"] == 20
+    assert out_windows.loc[5, "n_nodes"] == 21  # 20 ботів і жертва

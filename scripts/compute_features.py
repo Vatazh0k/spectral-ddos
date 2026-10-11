@@ -64,7 +64,7 @@ def main() -> None:
             overrides["volume_ratio"] = args.volume_ratio
         cfg = config_for(args.inject, n_bots=args.n_bots, victim=ip_to_int(args.victim), **overrides)
         positions = choose_start_windows(windows, args.positions, cfg.duration, args.seed)
-        edges, labels = inject_many(edges, windows, cfg, positions)
+        edges, windows, labels = inject_many(edges, windows, cfg, positions)
         meta = {"scenario": cfg.scenario, "n_bots": cfg.n_bots, "volume_ratio": cfg.volume_ratio}
     elif args.day in CICIDS2017:
         labels = label_windows(windows, CICIDS2017[args.day], args.dt, args.tz_offset)

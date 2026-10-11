@@ -23,7 +23,7 @@ def normal_matrix(n: int = 400, seed: int = 0) -> np.ndarray:
 def test_column_sets_match_the_specification():
     assert SPECTRAL_COLUMNS == ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
     assert VOLUME_COLUMNS == ("packets", "bytes")
-    assert ENTROPY_COLUMNS == ("entropy_src", "entropy_dst")
+    assert ENTROPY_COLUMNS == ("entropy_nodes",)
 
 
 def test_ewma_smooths_a_single_spike():

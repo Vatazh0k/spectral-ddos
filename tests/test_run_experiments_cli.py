@@ -51,8 +51,8 @@ def test_e2_writes_metrics_for_every_detector(tmp_path):
     victim = ip_to_int("192.168.10.50")
     clean = compute_feature_table(edges, windows)
     cfg = config_for("S1", n_bots=200, victim=victim)
-    attacked_edges, labels = inject_many(edges, windows, cfg, positions=[30])
-    attacked = compute_feature_table(attacked_edges, windows, labels=labels)
+    attacked_edges, attacked_windows, labels = inject_many(edges, windows, cfg, positions=[30])
+    attacked = compute_feature_table(attacked_edges, attacked_windows, labels=labels)
     clean_path = tmp_path / "clean.parquet"
     attacked_path = tmp_path / "attacked.parquet"
     clean.to_parquet(clean_path, index=False)

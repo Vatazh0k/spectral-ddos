@@ -20,7 +20,12 @@ MAD_SCALE = 1.4826
 SPECTRAL_COLUMNS = FEATURE_NAMES
 """Спектральні ознаки; походять від FEATURE_NAMES, щоб набір не розійшовся з features.py."""
 VOLUME_COLUMNS = ("packets", "bytes")
-ENTROPY_COLUMNS = ("entropy_src", "entropy_dst")
+ENTROPY_COLUMNS = ("entropy_nodes",)
+"""Базовий метод B2: ентропія розподілу пакетів по вузлах.
+
+Ентропії за адресами джерела й отримувача тут не годяться: їх неможливо відтворити з
+агрегатів ребер, тому синтетична інжекція їх не змінює, і метод був би сліпий до неї.
+"""
 
 
 def ewma(x: np.ndarray, alpha: float) -> np.ndarray:

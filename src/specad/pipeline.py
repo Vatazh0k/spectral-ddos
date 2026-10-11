@@ -37,23 +37,28 @@ def inject_many(
     windows: pd.DataFrame,
     cfg: InjectionConfig,
     positions: Sequence[int],
-) -> tuple[pd.DataFrame, np.ndarray]:
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Інжекція в кілька початкових вікон.
+
+    Повертає (ребра, підсумки вікон, мітки). Підсумки повертаються разом із ребрами, бо
+    базові методи за обсягом трафіку читають саме їх.
 
     Кожна позиція отримує свій seed (cfg.seed + номер позиції), тому ботнети в різних
     атаках різні, але все лишається відтворюваним.
     """
     median_packets = median_window_packets(windows)
-    out = edges
+    out_edges, out_windows = edges, windows
     labels = np.zeros(len(windows), dtype=np.int8)
     id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
     for i, start in enumerate(positions):
-        out = inject(out, replace(cfg, seed=cfg.seed + i), int(start), median_packets)
+        out_edges, out_windows = inject(
+            out_edges, out_windows, replace(cfg, seed=cfg.seed + i), int(start), median_packets
+        )
         for offset in range(cfg.duration):
             row = id_to_row.get(int(start) + offset)
             if row is not None:
                 labels[row] = 1
-    return out, labels
+    return out_edges, out_windows, labels
 
 
 def compute_feature_table(

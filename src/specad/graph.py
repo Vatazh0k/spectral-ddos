@@ -54,3 +54,30 @@ def build_adjacency(
     A.setdiag(0.0)
     A.eliminate_zeros()
     return A, nodes.astype(np.uint32)
+
+
+def node_packet_entropy(edges: pd.DataFrame) -> float:
+    """Ентропія Шеннона (у бітах) розподілу пакетів по вузлах графа вікна.
+
+    Напрямок у моделі графа згорнутий, тому це безнапрямкова версія ознаки з роботи
+    Lakhina та ін.: не ентропія адрес джерела чи отримувача, а ентропія того, як трафік
+    вікна розподілений між хостами. Принципово, що вона рахується з ребер: отже,
+    синтетична інжекція її змінює, і базовий метод за ентропією справді конкурує зі
+    спектральним (ентропії з підсумків вікна інжекція змінити не може).
+    """
+    if len(edges) == 0:
+        return 0.0
+    pairs = edges[edges["ip_a"] != edges["ip_b"]]
+    if len(pairs) == 0:
+        return 0.0
+    ips = np.concatenate([pairs["ip_a"].to_numpy(), pairs["ip_b"].to_numpy()])
+    packets = np.tile(pairs["packets"].to_numpy().astype(np.float64), 2)
+    order = np.argsort(ips, kind="stable")
+    ips, packets = ips[order], packets[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(ips)) + 1]
+    per_node = np.add.reduceat(packets, starts)
+    total = per_node.sum()
+    if total <= 0:
+        return 0.0
+    p = per_node[per_node > 0] / total
+    return float(-(p * np.log2(p)).sum()) + 0.0

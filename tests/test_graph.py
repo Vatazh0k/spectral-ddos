@@ -75,3 +75,25 @@ def test_weights_land_on_the_right_pairs():
     for a, b, packets in rows:
         i, j = index[ip_to_int(a)], index[ip_to_int(b)]
         assert dense[i, j] == packets and dense[j, i] == packets
+
+
+def test_node_packet_entropy_grows_with_the_number_of_sources():
+    from specad.graph import node_packet_entropy
+
+    assert node_packet_entropy(edges([])) == 0.0
+    # два вузли по 10 пакетів на спільному ребрі: розподіл рівномірний, ентропія 1 біт
+    assert np.isclose(node_packet_entropy(edges([("10.0.0.1", "10.0.0.2", 10)])), 1.0)
+    # зірка з трьох листків: центр має 3/6 пакетів, кожен листок 1/6
+    star = [("10.0.0.1", "10.0.0.2", 1), ("10.0.0.1", "10.0.0.3", 1), ("10.0.0.1", "10.0.0.4", 1)]
+    expected = -(0.5 * np.log2(0.5) + 3 * (1 / 6) * np.log2(1 / 6))
+    assert np.isclose(node_packet_entropy(edges(star)), expected)
+    # більше джерел — вища ентропія
+    wide = [(f"10.0.{i // 256}.{i % 256}", "192.168.10.50", 1) for i in range(50)]
+    assert node_packet_entropy(edges(wide)) > node_packet_entropy(edges(star))
+
+
+def test_node_packet_entropy_ignores_self_loops():
+    from specad.graph import node_packet_entropy
+
+    rows = [("10.0.0.1", "10.0.0.1", 99), ("10.0.0.2", "10.0.0.3", 10)]
+    assert np.isclose(node_packet_entropy(edges(rows)), 1.0)
