@@ -58,11 +58,16 @@ def build_detector(spec: DetectorSpec):
 
 
 def calibrate(normal_features: pd.DataFrame, spec: DetectorSpec, fpr_target: float = 0.01):
-    """Навчання на train-частині нормального дня і поріг на val-частині."""
+    """Навчання на train-частині нормального дня і поріг на val-частині.
+
+    Оцінки рахуються на всьому ряду, і лише потім береться валідаційний зріз: EWMA
+    у RobustZDetector причинне, тож оцінювання самого зрізу перезапустило б згладжування
+    з його першого вікна і дало б поріг, не порівнянний з оцінками на повному ряді.
+    """
     X = normal_features[list(spec.columns)].to_numpy(dtype=np.float64)
     train, val, _ = time_split(len(X))
     det = build_detector(spec).fit(X[train])
-    return det, choose_threshold(det.score(X[val]), fpr_target)
+    return det, choose_threshold(det.score(X)[val], fpr_target)
 
 
 def evaluate_on(features: pd.DataFrame, spec: DetectorSpec, detector, threshold: float) -> dict:

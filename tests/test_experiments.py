@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from specad.detectors import SPECTRAL_COLUMNS, VOLUME_COLUMNS
+from specad.detectors import MAD_SCALE, SPECTRAL_COLUMNS, VOLUME_COLUMNS, time_split
 from specad.experiments import (
     DETECTOR_SPECS,
     DetectorSpec,
@@ -49,7 +49,10 @@ def test_calibrated_detector_keeps_fpr_near_target_on_clean_data():
     features = normal_features(600)
     spec = DETECTOR_SPECS[0]
     det, thr = calibrate(features, spec, fpr_target=0.01)
-    metrics = evaluate_on(features, spec, det, thr)
+    # на відкладеній частині, якої не бачили ні навчання, ні вибір порога
+    _, _, test = time_split(len(features))
+    held_out = features.iloc[test].reset_index(drop=True)
+    metrics = evaluate_on(held_out, spec, det, thr)
     assert metrics["fpr"] <= 0.05
     assert metrics["detector"] == "D1"
     assert metrics["total_episodes"] == 0
@@ -73,6 +76,11 @@ def test_detectability_threshold_matches_the_formula():
     assert np.isclose(detectability_threshold(constant, victim_degree=0.0), 25.0)
     assert np.isclose(detectability_threshold(constant, victim_degree=10.0), 15.0)
     assert detectability_threshold(constant, victim_degree=100.0) == 0.0
+    # розсіяний фон: медіана 5, MAD 1, тож σ̂ = MAD_SCALE і N* = (5 + 3·MAD_SCALE)²
+    spread = np.array([3.0, 4.0, 5.0, 6.0, 7.0])
+    expected = (5.0 + 3.0 * MAD_SCALE) ** 2
+    assert np.isclose(detectability_threshold(spread, victim_degree=0.0), expected)
+    assert not np.isclose(expected, 64.0)  # без масштабування MAD вийшло б (5 + 3)²
 
 
 def test_leave_one_out_specs_drop_exactly_one_feature_each():
@@ -98,6 +106,22 @@ def test_sensitivity_table_has_a_row_per_scenario_bots_and_detector():
     assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr", "n_star"}
     strong = table[(table["scenario"] == "S1") & (table["n_bots"] == 100) & (table["detector"] == "D1")]
     assert strong["recall"].iloc[0] == 1.0
+
+
+def test_s3_is_swept_as_a_single_source_scenario():
+    # S3 за визначенням має одне джерело, тож сітка кількості ботів до нього не застосовується
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S3",),
+        n_bots_grid=(10, 500),
+        victim=VICTIM,
+        n_positions=3,
+        weight="log",
+    )
+    assert table["n_bots"].unique().tolist() == [1]
+    assert len(table) == len(DETECTOR_SPECS)
 
 
 def test_cost_table_measures_per_window_time():
