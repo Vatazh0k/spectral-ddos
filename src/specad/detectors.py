@@ -1,0 +1,101 @@
+"""Детектори аномалій без учителя та вибір порога за цільовим FPR.
+
+Базові неспектральні методи (B1 за обсягом, B2 за ентропіями) — це той самий
+RobustZDetector, навчений на інших колонках: так порівняння чесне, бо процедура
+порогування однакова для всіх.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from sklearn.ensemble import IsolationForest
+
+MAD_SCALE = 1.4826
+"""Множник, що робить MAD незсуненою оцінкою σ для нормального розподілу."""
+
+SPECTRAL_COLUMNS = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+VOLUME_COLUMNS = ("packets", "bytes")
+ENTROPY_COLUMNS = ("entropy_src", "entropy_dst")
+
+
+def ewma(x: np.ndarray, alpha: float) -> np.ndarray:
+    """Експоненційне згладжування: s_t = α·x_t + (1−α)·s_{t−1}, s_0 = x_0."""
+    x = np.asarray(x, dtype=np.float64)
+    out = np.empty_like(x)
+    if x.size == 0:
+        return out
+    acc = float(x[0])
+    for i, value in enumerate(x):
+        acc = alpha * float(value) + (1.0 - alpha) * acc
+        out[i] = acc
+    return out
+
+
+@dataclass
+class RobustZDetector:
+    """D1: score = EWMA(max_j |z_j|), z — робастний z-score ознаки."""
+
+    alpha: float = 0.3
+    center_: np.ndarray | None = field(default=None, init=False)
+    scale_: np.ndarray | None = field(default=None, init=False)
+
+    def fit(self, X: np.ndarray) -> "RobustZDetector":
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = np.median(X, axis=0)
+        mad = np.median(np.abs(X - self.center_), axis=0) * MAD_SCALE
+        self.scale_ = np.where(mad > 0, mad, 1.0)
+        return self
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        if self.center_ is None:
+            raise RuntimeError("детектор не навчений: спершу викличте fit")
+        z = np.abs((np.asarray(X, dtype=np.float64) - self.center_) / self.scale_)
+        return ewma(z.max(axis=1), self.alpha)
+
+
+@dataclass
+class IForestDetector:
+    """D2: Isolation Forest на стандартизованих ознаках; score = −score_samples."""
+
+    n_estimators: int = 200
+    random_state: int = 0
+    model_: IsolationForest | None = field(default=None, init=False)
+    center_: np.ndarray | None = field(default=None, init=False)
+    scale_: np.ndarray | None = field(default=None, init=False)
+
+    def fit(self, X: np.ndarray) -> "IForestDetector":
+        X = np.asarray(X, dtype=np.float64)
+        self.center_ = X.mean(axis=0)
+        std = X.std(axis=0)
+        self.scale_ = np.where(std > 0, std, 1.0)
+        self.model_ = IsolationForest(
+            n_estimators=self.n_estimators, random_state=self.random_state
+        ).fit((X - self.center_) / self.scale_)
+        return self
+
+    def score(self, X: np.ndarray) -> np.ndarray:
+        if self.model_ is None:
+            raise RuntimeError("детектор не навчений: спершу викличте fit")
+        Xs = (np.asarray(X, dtype=np.float64) - self.center_) / self.scale_
+        return -self.model_.score_samples(Xs)
+
+
+def choose_threshold(scores: np.ndarray, fpr_target: float = 0.01) -> float:
+    """Поріг як квантиль (1 − fpr_target) оцінок на нормальних валідаційних вікнах."""
+    return float(np.quantile(np.asarray(scores, dtype=np.float64), 1.0 - fpr_target))
+
+
+def alarms(scores: np.ndarray, threshold: float) -> np.ndarray:
+    """Булева маска тривог."""
+    return np.asarray(scores, dtype=np.float64) > threshold
+
+
+def time_split(
+    n: int, train_frac: float = 0.6, val_frac: float = 0.2
+) -> tuple[slice, slice, slice]:
+    """Розбиття за часом на навчання / валідацію (поріг) / тест без перемішування."""
+    n_train = int(n * train_frac)
+    n_val = int(n * val_frac)
+    return slice(0, n_train), slice(n_train, n_train + n_val), slice(n_train + n_val, n)
