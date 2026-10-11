@@ -72,6 +72,8 @@ def test_e2_writes_metrics_for_every_detector(tmp_path):
     assert table["detector"].tolist() == ["D1", "D2", "B1", "B2"]
     assert {"precision", "recall", "f1", "fpr", "mean_delay_windows"} <= set(table.columns)
     assert (tmp_path / "figures" / "E2.pdf").exists()
+    assert {"top1_accuracy", "top3_accuracy", "localized_windows"} <= set(table.columns)
+    assert table["top1_accuracy"].iloc[0] == 1.0
 
 
 def test_e3_covers_weight_ablations_and_leave_one_out(tmp_path):

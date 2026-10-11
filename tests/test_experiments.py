@@ -149,3 +149,37 @@ def test_volume_and_entropy_baselines_see_the_attack():
     assert recall["D1"] > 0.8
     assert recall["B1"] > 0.8  # обсяг
     assert recall["B2"] > 0.8  # ентропія по вузлах
+
+
+def test_evaluate_on_reports_localization_when_the_victim_is_known():
+    # без цього твердження новизни про локалізацію жертви не мало б жодного числа
+    from specad.pipeline import compute_feature_table, inject_many
+    from specad.injection import config_for
+
+    edges, windows = background(60)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=200, victim=VICTIM)
+    attacked_edges, attacked_windows, labels = inject_many(edges, windows, cfg, positions=[40, 50])
+    attacked = compute_feature_table(attacked_edges, attacked_windows, labels=labels)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(clean, spec)
+    metrics = evaluate_on(attacked, spec, det, thr, victim=VICTIM)
+    assert metrics["localized_windows"] >= 1
+    assert metrics["top1_accuracy"] == 1.0
+    assert metrics["top3_accuracy"] == 1.0
+    # без жертви полів локалізації немає зовсім, а не NaN
+    assert "top1_accuracy" not in evaluate_on(attacked, spec, det, thr)
+
+
+def test_evaluate_on_drops_excluded_windows_from_the_metrics():
+    # чужі атаки в тому самому захопленні не повинні рахуватися хибними тривогами
+    features = normal_features(600)
+    features.loc[100:109, "lambda1_bin"] = 50.0  # сторонній інцидент, не наш клас атак
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features.assign(lambda1_bin=normal_features(600)["lambda1_bin"]), spec)
+    with_them = evaluate_on(features, spec, det, thr)
+    features["excluded"] = 0
+    features.loc[100:109, "excluded"] = 1
+    without_them = evaluate_on(features, spec, det, thr)
+    assert with_them["fp"] > without_them["fp"]
+    assert without_them["fpr"] < with_them["fpr"]

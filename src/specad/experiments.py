@@ -25,7 +25,7 @@ from .detectors import (
     choose_threshold,
     time_split,
 )
-from .evaluate import detection_delay, window_metrics
+from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
 from .injection import config_for
 from .pipeline import compute_feature_table, inject_many
@@ -70,16 +70,46 @@ def calibrate(normal_features: pd.DataFrame, spec: DetectorSpec, fpr_target: flo
     return det, choose_threshold(det.score(X)[val], fpr_target)
 
 
-def evaluate_on(features: pd.DataFrame, spec: DetectorSpec, detector, threshold: float) -> dict:
-    """Метрики детектора на таблиці ознак із колонкою label."""
+def evaluate_on(
+    features: pd.DataFrame,
+    spec: DetectorSpec,
+    detector,
+    threshold: float,
+    victim: int | None = None,
+) -> dict:
+    """Метрики детектора на таблиці ознак із колонкою label.
+
+    Оцінки рахуються на всьому ряді (EWMA причинне), а вже потім вікна з колонкою
+    excluded == 1 відкидаються з метрик: це атаки іншого класу в тому самому захопленні,
+    які не можна рахувати ні атакою, ні нормою.
+
+    Якщо передано victim, додаються точність локалізації top-1 і top-3 — саме звідси
+    беруться числа для твердження новизни про локалізацію жертви. Маска — атаковані вікна,
+    у яких детектор підняв тривогу: локалізувати жертву у пропущеному вікні сенсу не має.
+    """
     X = features[list(spec.columns)].to_numpy(dtype=np.float64)
     scores = detector.score(X)
     y_pred = alarms(scores, threshold).astype(int)
     y_true = features["label"].to_numpy().astype(int)
-    out = window_metrics(y_true, y_pred, scores)
+    keep = (
+        features["excluded"].to_numpy() == 0
+        if "excluded" in features.columns
+        else np.ones(len(features), dtype=bool)
+    )
+    out = window_metrics(y_true[keep], y_pred[keep], scores[keep])
     out.update(detection_delay(y_true, y_pred))
     out["detector"] = spec.name
     out["threshold"] = float(threshold)
+    if victim is not None and "victim_top1" in features.columns:
+        located = localization_accuracy(
+            np.full(len(features), victim, dtype=np.uint32),
+            features["victim_top1"].to_numpy(),
+            list(features["victim_top3"]),
+            (y_pred == 1) & (y_true == 1) & keep,
+        )
+        out["top1_accuracy"] = located["top1_accuracy"]
+        out["top3_accuracy"] = located["top3_accuracy"]
+        out["localized_windows"] = located["n_windows"]
     return out
 
 
@@ -138,7 +168,7 @@ def sensitivity_table(
                 injected_edges, injected_windows, weight=weight, labels=labels
             )
             for name, (spec, det, thr) in calibrated.items():
-                metrics = evaluate_on(features, spec, det, thr)
+                metrics = evaluate_on(features, spec, det, thr, victim=victim)
                 rows.append(
                     {
                         "scenario": scenario,

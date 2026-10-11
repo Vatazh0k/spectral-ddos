@@ -25,13 +25,14 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from specad.injection import choose_start_windows, config_for  # noqa: E402
 from specad.ipaddr import ip_to_int  # noqa: E402
-from specad.labels import CICIDS2017, label_windows  # noqa: E402
+from specad.labels import CICIDS2017, EXCLUDED_CICIDS2017, label_windows  # noqa: E402
 from specad.pipeline import compute_feature_table, inject_many  # noqa: E402
 
 
@@ -56,6 +57,7 @@ def main() -> None:
     edges = pd.read_parquet(args.edges)
     windows = pd.read_parquet(args.windows)
     labels = None
+    excluded = None
     meta = {"scenario": "", "n_bots": 0, "volume_ratio": 0.0}
 
     if args.inject:
@@ -68,9 +70,13 @@ def main() -> None:
         meta = {"scenario": cfg.scenario, "n_bots": cfg.n_bots, "volume_ratio": cfg.volume_ratio}
     elif args.day in CICIDS2017:
         labels = label_windows(windows, CICIDS2017[args.day], args.dt, args.tz_offset)
+        excluded = label_windows(
+            windows, EXCLUDED_CICIDS2017[args.day], args.dt, args.tz_offset
+        )
         meta = {"scenario": f"real:{args.day}", "n_bots": 0, "volume_ratio": 0.0}
 
     table = compute_feature_table(edges, windows, weight=args.weight, labels=labels, meta=meta)
+    table["excluded"] = excluded if excluded is not None else np.int8(0)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     table.to_parquet(out, index=False)

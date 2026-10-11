@@ -167,7 +167,7 @@ def main() -> None:
         rows = []
         for spec in DETECTOR_SPECS:
             det, thr = calibrate(normal, spec, args.fpr_target)
-            rows.append(evaluate_on(attacked, spec, det, thr))
+            rows.append(evaluate_on(attacked, spec, det, thr, victim=ip_to_int(args.victim)))
         table = pd.DataFrame(rows)
         draw = partial(plot_bars, column="f1", title="E2: реальні атаки CIC-IDS2017")
 
