@@ -15,8 +15,8 @@ def star(n_leaves: int) -> sp.csr_matrix:
 
 
 def complete(n: int) -> sp.csr_matrix:
-    A = sp.csr_matrix(np.ones((n, n)) - np.eye(n))
-    return A
+    """K(n): повний граф, спектр A = {n−1, −1 кратності n−1}."""
+    return sp.csr_matrix(np.ones((n, n)) - np.eye(n))
 
 
 def path(n: int) -> sp.csr_matrix:
@@ -68,6 +68,31 @@ def test_largest_component_picks_the_star_not_the_triangle():
     assert B.shape[0] == 11
     assert idx.tolist() == list(range(11))
     assert np.isclose(spectral.lambda2_normalized_laplacian(A), 1.0, rtol=1e-6)
+
+
+def test_top_eigenvalues_sparse_branch():
+    # 401 і 300 вершин > DENSE_LIMIT, тож працює гілка eigsh
+    vals = spectral.top_eigenvalues(star(400), k=2)
+    assert np.isclose(vals[0], 20.0, rtol=1e-6)
+    assert np.isclose(vals[1], 0.0, atol=1e-6)
+    vals_k = spectral.top_eigenvalues(complete(300), k=2)
+    assert np.isclose(vals_k[0], 299.0, rtol=1e-6)
+    assert np.isclose(vals_k[1], -1.0, rtol=1e-6)
+
+
+def test_lambda2_falls_back_when_the_fast_branch_cannot_converge():
+    # ланцюжок на 3500 вершин: λ₂ ≈ 4e-7, швидка гілка не збігається, працює резерв
+    n = 3500
+    got = spectral.lambda2_normalized_laplacian(path(n))
+    assert np.isclose(got, 1 - np.cos(np.pi / (n - 1)), rtol=1e-3)
+
+
+def test_single_vertex_gives_zeros():
+    single = sp.csr_matrix((1, 1))
+    lam1, v1 = spectral.principal_eigenpair(single)
+    assert lam1 == 0.0
+    assert spectral.ipr(v1) == 0.0
+    assert spectral.top_eigenvalues(single, k=2).tolist() == [0.0, 0.0]
 
 
 def test_lambda2_sparse_branch_agrees_with_theory():
