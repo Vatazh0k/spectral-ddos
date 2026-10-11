@@ -3995,7 +3995,7 @@ def main() -> None:
     print(f"\nнайкращий зсув: {best:+.1f} год")
     print("використовуйте його як --tz-offset у scripts/compute_features.py")
 
-    # reindex за таблицею вікон: víctim_packet_rate пропускає вікна без жертви,
+    # reindex за таблицею вікон: victim_packet_rate пропускає вікна без жертви,
     # і без цього на графіку вони з'єдналися б лінією замість нулів
     rate = victim_packet_rate(edges, intervals[0].victim).reindex(
         windows["window_id"], fill_value=0
