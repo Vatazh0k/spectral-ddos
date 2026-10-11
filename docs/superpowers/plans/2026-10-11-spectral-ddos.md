@@ -746,7 +746,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
 .venv/bin/pytest tests/test_graph.py tests/test_features.py -q
 ```
 
-Очікується: `18 passed`.
+Очікується: `17 passed`.
 
 - [ ] **Крок 5: Коміт**
 
