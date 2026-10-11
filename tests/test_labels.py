@@ -124,3 +124,36 @@ def test_victim_packet_rate_sums_packets_touching_the_victim():
     )
     rate = victim_packet_rate(edges, VICTIM)
     assert rate.loc[0] == 10 and rate.loc[1] == 3
+
+
+def test_estimate_tz_offset_recovers_a_known_shift():
+    from specad.labels import estimate_tz_offset
+
+    true_offset = -3.0
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:05", VICTIM),)
+    n = 40
+    base = ts_of("2017-07-05 09:50", true_offset)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+            "packets": np.full(n, 100, dtype=np.int64),
+        }
+    )
+    attacked = (windows["win_start_ts"] >= ts_of("2017-07-05 10:00", true_offset)) & (
+        windows["win_start_ts"] < ts_of("2017-07-05 10:05", true_offset)
+    )
+    v = ip_to_int(VICTIM)
+    other = ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": windows["window_id"].to_numpy(),
+            "ip_a": np.full(n, min(v, other), dtype=np.uint32),
+            "ip_b": np.full(n, max(v, other), dtype=np.uint32),
+            "packets": np.where(attacked, 10000, 10).astype(np.int32),
+        }
+    )
+    best, scan = estimate_tz_offset(edges, windows, intervals, dt=DT)
+    assert np.isclose(best, true_offset)
+    assert set(scan.columns) == {"tz_offset_hours", "ratio", "labelled_windows"}
+    assert scan["ratio"].max() > 10.0

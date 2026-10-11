@@ -94,3 +94,47 @@ def victim_packet_rate(edges: pd.DataFrame, victim_ip: str) -> pd.Series:
     v = ip_to_int(victim_ip)
     mask = (edges["ip_a"] == v) | (edges["ip_b"] == v)
     return edges.loc[mask].groupby("window_id")["packets"].sum()
+
+
+def estimate_tz_offset(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    intervals: tuple[AttackInterval, ...],
+    dt: float,
+    candidates: np.ndarray | None = None,
+) -> tuple[float, pd.DataFrame]:
+    """Зсув, за якого інтервали атак найкраще накладаються на пік трафіку до жертви.
+
+    Для кожного зсуву-кандидата рахується відношення середньої інтенсивності трафіку до
+    жертви у розмічених вікнах до середньої в усіх інших. Повертає (найкращий зсув,
+    таблиця сканування) — таблицю варто показати в роботі як обґрунтування вибору.
+    """
+    if candidates is None:
+        candidates = np.arange(-12.0, 12.5, 0.5)
+    victim_ip = intervals[0].victim
+    rate = victim_packet_rate(edges, victim_ip)
+    series = (
+        windows[["window_id"]]
+        .assign(rate=windows["window_id"].map(rate).fillna(0.0).to_numpy(dtype=np.float64))["rate"]
+        .to_numpy()
+    )
+    rows: list[dict] = []
+    for offset in candidates:
+        labels = label_windows(windows, intervals, dt, float(offset)).astype(bool)
+        inside = series[labels]
+        outside = series[~labels]
+        ratio = (
+            float(inside.mean() / outside.mean())
+            if inside.size and outside.size and outside.mean() > 0
+            else 0.0
+        )
+        rows.append(
+            {
+                "tz_offset_hours": float(offset),
+                "ratio": ratio,
+                "labelled_windows": int(labels.sum()),
+            }
+        )
+    scan = pd.DataFrame(rows)
+    best = float(scan.loc[scan["ratio"].idxmax(), "tz_offset_hours"])
+    return best, scan
