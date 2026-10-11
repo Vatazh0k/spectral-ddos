@@ -4796,6 +4796,367 @@ git commit -m "Локалізація жертви потрапляє в рез�
 
 ---
 
+### Задача 16: чесність і вартість експерименту E1
+
+**Файли:**
+- Змінити: `src/specad/pipeline.py` (`compute_feature_table(..., only_windows=None)`, `feature_table_with_injection`)
+- Змінити: `src/specad/experiments.py` (`sensitivity_table`: кеш чистої таблиці, seeds, інтенсивність, `fpr_heldout`, k з порога)
+- Змінити: `scripts/run_experiments.py` (`--seeds`, `--volume-ratios`, новий `plot_e1`)
+- Тест: `tests/test_pipeline.py`, `tests/test_experiments.py`, `tests/test_run_experiments_cli.py`
+
+**Чому.** Чотири знахідки фінальної рецензії, усі про те, як читаються числа E1.
+
+1. **Вартість.** Для кожної комірки сітки перераховувалися ознаки цілого дня, хоча інжекція змінює
+   20 вікон із майже трьох тисяч. На реальному дні 4 сценарії × 6 значень N — це години, а з осями
+   інтенсивності й seed-ів стало б десятками годин. Тому чиста таблиця ознак рахується один раз, а
+   для кожної конфігурації перераховуються лише зачеплені вікна.
+2. **FPR міряли там, де налаштовували.** `evaluate_on` рахував частку хибних тривог по всьому дню,
+   включно з вікнами, на яких детектор навчався і на яких обирався поріг. Специфікація (розділ 4.3)
+   відводить для цього останні 20 %. Додається окрема колонка `fpr_heldout`.
+3. **N\* рахувався при k = 3.0**, тоді як поріг D1 — це 99-й процентиль оцінок, тобто для нормального
+   фону приблизно k = 2.33. Рисунок E1 порівнює теоретичний поріг з емпіричною кривою, тож 50 %
+   розбіжності в самій величині, яку робота перевіряє, недопустимі. Оскільки оцінка D1 — це
+   max |z|, а поріг виражений у тих самих одиницях, k береться просто з порога D1.
+4. **Recall подавався без невизначеності.** 20 інжектованих позицій дають біноміальну похибку до
+   ±11 відсоткових пунктів, а крива малювалася по одному seed. Тепер сітка проходиться для кількох
+   seed-ів, а рисунок показує середнє зі смугою мінімум–максимум.
+
+Заодно з'являється ось вісь інтенсивності, якої вимагає специфікація (розділ 6, E1: «recall залежно
+від N **та від інтенсивності**»), і зникає подвійна робота в E3.
+
+**Інтерфейси:**
+- Віддає: `compute_feature_table(..., only_windows=None)`;
+  `feature_table_with_injection(clean, edges, windows, cfg, positions, weight="log", meta=None) -> pd.DataFrame`;
+  `sensitivity_table(..., seeds=(0, 1, 2), volume_ratios=(None,))` з колонками `seed`,
+  `volume_ratio`, `fpr_heldout`, `k_from_threshold`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_only_windows_computes_a_subset():
+    edges, windows = background(6)
+    table = compute_feature_table(edges, windows, only_windows=[1, 4])
+    assert table["window_id"].tolist() == [1, 4]
+
+
+def test_patched_feature_table_matches_a_full_recompute():
+    # це та сама таблиця, що й при повному перерахунку, лише дешевша:
+    # інакше оптимізація тихо змінювала б числа експерименту
+    from specad.pipeline import feature_table_with_injection
+
+    edges, windows = background(20)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=30, victim=VICTIM)
+    patched = feature_table_with_injection(clean, edges, windows, cfg, positions=[5, 9])
+    full_edges, full_windows, labels = inject_many(edges, windows, cfg, positions=[5, 9])
+    full = compute_feature_table(full_edges, full_windows, labels=labels)
+    pd.testing.assert_frame_equal(patched[full.columns], full)
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_sensitivity_table_reports_seeds_and_held_out_fpr():
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S1",),
+        n_bots_grid=(50,),
+        victim=VICTIM,
+        n_positions=3,
+        weight="log",
+        seeds=(0, 1),
+    )
+    assert sorted(table["seed"].unique()) == [0, 1]
+    assert len(table) == 2 * len(DETECTOR_SPECS)
+    assert (table["fpr_heldout"] <= 0.05).all()
+    # k для N* узято з порога D1, а не з константи 3.0
+    assert table["k_from_threshold"].iloc[0] != 3.0
+
+
+def test_intensity_axis_is_swept():
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S2",),
+        n_bots_grid=(50,),
+        victim=VICTIM,
+        n_positions=3,
+        seeds=(0,),
+        volume_ratios=(0.2, 2.0),
+    )
+    assert sorted(table["volume_ratio"].unique()) == [0.2, 2.0]
+    assert len(table) == 2 * len(DETECTOR_SPECS)
+```
+
+Додати в `tests/test_run_experiments_cli.py` у тест E1, після читання CSV:
+
+```python
+    assert {"seed", "volume_ratio", "fpr_heldout", "k_from_threshold"} <= set(table.columns)
+    assert sorted(table["seed"].unique()) == [0, 1]
+```
+
+і в самій команді цього тесту додати `"--seeds", "0,1",`.
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_pipeline.py tests/test_experiments.py -q
+```
+
+Очікується: `TypeError` про невідомий аргумент `only_windows`, `ImportError` для
+`feature_table_with_injection` і `KeyError: 'seed'`.
+
+- [ ] **Крок 3: Оновити `compute_feature_table` у `src/specad/pipeline.py`**
+
+Підпис і початок циклу:
+
+```python
+def compute_feature_table(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    weight: str = "log",
+    labels: np.ndarray | None = None,
+    meta: dict | None = None,
+    only_windows: Sequence[int] | None = None,
+) -> pd.DataFrame:
+    """Один рядок на вікно: спектральні ознаки, контекст, розмітка, метадані прогону.
+
+    n_nodes / n_edges беруться з ребер (саме їх бачить граф), а не з підсумків вікна.
+    only_windows обмежує обчислення переліком вікон: інжекція змінює лише кілька вікон
+    із тисяч, і перераховувати через це весь день немає потреби.
+    """
+    empty = edges.iloc[0:0]
+    groups = {int(key): group for key, group in edges.groupby("window_id")}
+    wanted = None if only_windows is None else {int(w) for w in only_windows}
+    rows: list[dict] = []
+    for i, w in enumerate(windows.itertuples(index=False)):
+        wid = int(w.window_id)
+        if wanted is not None and wid not in wanted:
+            continue
+```
+
+Решта тіла функції не змінюється.
+
+- [ ] **Крок 4: Додати `feature_table_with_injection` у `src/specad/pipeline.py`**
+
+```python
+def feature_table_with_injection(
+    clean: pd.DataFrame,
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+    weight: str = "log",
+    meta: dict | None = None,
+) -> pd.DataFrame:
+    """Таблиця ознак дня з інжекцією, перераховуючи лише зачеплені вікна.
+
+    Чисті вікна беруться з готової таблиці clean, яку достатньо порахувати один раз на
+    день. Результат мусить бути тим самим, що й при повному перерахунку (це перевіряє
+    test_patched_feature_table_matches_a_full_recompute): оптимізація, яка змінює числа
+    експерименту, була б гіршою за повільний перебір.
+    """
+    injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions)
+    affected = sorted(
+        {int(start) + offset for start in positions for offset in range(cfg.duration)}
+    )
+    patch = compute_feature_table(
+        injected_edges,
+        injected_windows,
+        weight=weight,
+        labels=labels,
+        meta=meta,
+        only_windows=affected,
+    )
+    table = clean.copy()
+    if meta:
+        for key, value in meta.items():
+            table[key] = value
+    table["label"] = labels
+    table = table.set_index("window_id")
+    patch = patch.set_index("window_id")
+    table.loc[patch.index, patch.columns] = patch
+    table = table.reset_index()
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
+```
+
+- [ ] **Крок 5: Переписати `sensitivity_table` у `src/specad/experiments.py`**
+
+```python
+def sensitivity_table(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    scenarios: Sequence[str],
+    n_bots_grid: Sequence[int],
+    victim: int,
+    n_positions: int = 20,
+    weight: str = "log",
+    fpr_target: float = 0.01,
+    seeds: Sequence[int] = (0, 1, 2),
+    volume_ratios: Sequence[float | None] = (None,),
+    specs: Sequence[DetectorSpec] = DETECTOR_SPECS,
+) -> pd.DataFrame:
+    """E1: recall залежно від сценарію, кількості джерел, інтенсивності та детектора.
+
+    Калібрування — на чистих ознаках того ж дня, оцінювання — на ознаках з інжекцією.
+    Кожна конфігурація проходиться для кількох seed-ів, бо при 20 інжектованих позиціях
+    біноміальна похибка recall досягає ±11 відсоткових пунктів, і крива по одному seed
+    була б читанням шуму.
+
+    fpr_heldout міряється на відкладеній частині чистого дня — тій, якої не бачили ні
+    навчання, ні вибір порога. k для N* береться з порога D1: його оцінка це max |z|,
+    тобто теоретичний і емпіричний пороги виражені в одних одиницях (константа 3.0
+    лишається тільки як запасний варіант, якщо спектрального детектора в наборі немає).
+    """
+    from .injection import choose_start_windows
+
+    clean = compute_feature_table(edges, windows, weight=weight)
+    calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
+
+    _, _, held_out = time_split(len(clean))
+    heldout_fpr: dict[str, float] = {}
+    for name, (spec, det, thr) in calibrated.items():
+        scores = det.score(clean[list(spec.columns)].to_numpy(dtype=np.float64))
+        heldout_fpr[name] = float(alarms(scores[held_out], thr).mean())
+
+    victim_degree = float(
+        ((edges["ip_a"] == victim) | (edges["ip_b"] == victim))
+        .groupby(edges["window_id"])
+        .sum()
+        .median()
+    )
+    spectral = [
+        spec
+        for spec in specs
+        if spec.kind == "robust_z" and tuple(spec.columns) == tuple(SPECTRAL_COLUMNS)
+    ]
+    k = float(calibrated[spectral[0].name][2]) if spectral else 3.0
+    n_star = detectability_threshold(clean["lambda1_bin"].to_numpy(), victim_degree, k=k)
+
+    rows: list[dict] = []
+    for scenario in scenarios:
+        # S3 — сценарій одного джерела, тож сітка кількості ботів до нього не застосовується
+        grid = (1,) if scenario == "S3" else tuple(int(x) for x in n_bots_grid)
+        for n_bots in grid:
+            for ratio in volume_ratios:
+                for seed in seeds:
+                    overrides: dict = {"seed": int(seed)}
+                    if ratio is not None:
+                        overrides["volume_ratio"] = float(ratio)
+                    cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, **overrides)
+                    positions = choose_start_windows(windows, n_positions, cfg.duration, int(seed))
+                    features = feature_table_with_injection(
+                        clean, edges, windows, cfg, positions, weight=weight
+                    )
+                    for name, (spec, det, thr) in calibrated.items():
+                        metrics = evaluate_on(features, spec, det, thr, victim=victim)
+                        rows.append(
+                            {
+                                "scenario": scenario,
+                                "n_bots": int(n_bots),
+                                "volume_ratio": cfg.volume_ratio,
+                                "seed": int(seed),
+                                "victim_degree": victim_degree,
+                                "n_star": n_star,
+                                "k_from_threshold": k,
+                                "fpr_heldout": heldout_fpr[name],
+                                **metrics,
+                            }
+                        )
+    return pd.DataFrame(rows)
+```
+
+Імпорти модуля доповнюються:
+
+```python
+from .pipeline import compute_feature_table, feature_table_with_injection
+```
+
+(`inject_many` звідси більше не потрібен), а також `alarms` і `SPECTRAL_COLUMNS` із `detectors`,
+якщо їх там ще немає.
+
+- [ ] **Крок 6: Оновити `scripts/run_experiments.py`**
+
+Нові аргументи:
+
+```python
+    ap.add_argument("--seeds", default="0,1,2", help="seed-и для повторів кожної конфігурації")
+    ap.add_argument(
+        "--volume-ratios",
+        default="",
+        help="перелік інтенсивностей у частках медіани вікна; порожньо — типова для сценарію",
+    )
+```
+
+Допоміжні перетворення поряд із читанням `--n-bots-grid` (у гілках E1 і E3):
+
+```python
+            seeds=tuple(int(x) for x in args.seeds.split(",")),
+            volume_ratios=(
+                tuple(float(x) for x in args.volume_ratios.split(","))
+                if args.volume_ratios
+                else (None,)
+            ),
+```
+
+Новий `plot_e1`:
+
+```python
+def plot_e1(table: pd.DataFrame, path: Path) -> None:
+    """Криві recall(N) по сценаріях: середнє по seed-ах зі смугою мінімум–максимум.
+
+    Смуга потрібна, бо при 20 позиціях біноміальна похибка recall досягає ±11 в. п., і
+    одинична крива виглядала б точнішою, ніж вона є.
+    """
+    scenarios = sorted(table["scenario"].unique())
+    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4), squeeze=False)
+    for ax, scenario in zip(axes[0], scenarios):
+        part = table[table["scenario"] == scenario]
+        for detector in sorted(part["detector"].unique()):
+            sub = part[part["detector"] == detector]
+            stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
+            ax.plot(stats.index, stats["mean"], marker="o", label=detector)
+            if sub["seed"].nunique() > 1:
+                ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
+        n_star = float(part["n_star"].iloc[0])
+        if n_star > 0:
+            ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"сценарій {scenario}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+```
+
+- [ ] **Крок 7: Запустити тести**
+
+```bash
+.venv/bin/pytest -q -W error
+```
+
+Очікується: уся збірка проходить без попереджень. Якщо
+`test_patched_feature_table_matches_a_full_recompute` падає на різниці — це означає, що дешевий
+шлях дає інші числа, ніж повний перерахунок, і виправляти треба саме його, а не тест.
+
+- [ ] **Крок 8: Коміт**
+
+```bash
+git add src/specad/pipeline.py src/specad/experiments.py scripts/run_experiments.py tests/
+git commit -m "E1: seed-и, вісь інтенсивності, чесний FPR і дешевий перебір" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
