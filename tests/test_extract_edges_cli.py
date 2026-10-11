@@ -4,9 +4,16 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from specad.ipaddr import ip_to_int
 from tests.test_io_pcap import ip_packet, write_pcap
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "extract_edges.py"
+
+
+def run_cli(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
 
 
 def test_cli_writes_edges_and_windows(tmp_path):
@@ -20,19 +27,13 @@ def test_cli_writes_edges_and_windows(tmp_path):
         ],
     )
     out = tmp_path / "data"
-    cmd = [
-        sys.executable,
-        str(Path("scripts/extract_edges.py")),
-        "--pcap", str(pcap),
-        "--day", "monday",
-        "--dt", "30",
-        "--out-dir", str(out),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = run_cli("--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out))
     assert proc.returncode == 0, proc.stderr
 
-    edges = pd.read_parquet(out / "edges" / "monday_w30.parquet")
-    windows = pd.read_parquet(out / "windows" / "monday_w30.parquet")
+    edges_path = out / "edges" / "monday_w30.parquet"
+    windows_path = out / "windows" / "monday_w30.parquet"
+    edges = pd.read_parquet(edges_path)
+    windows = pd.read_parquet(windows_path)
 
     assert edges["window_id"].tolist() == [0, 0, 1]
     assert str(edges["ip_a"].dtype) == "uint32" and str(edges["bytes"].dtype) == "int64"
@@ -40,3 +41,39 @@ def test_cli_writes_edges_and_windows(tmp_path):
     assert windows["packets"].tolist() == [2, 1]
     assert windows["n_nodes"].tolist() == [3, 2]
     assert set(edges["ip_a"]) == {ip_to_int("10.0.0.1")}
+    # схеми на диску мусять дослівно відповідати контракту даних
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location("extract_edges", SCRIPT)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert pq.read_schema(edges_path).equals(module.EDGE_SCHEMA)
+    assert pq.read_schema(windows_path).equals(module.WINDOW_SCHEMA)
+    assert module.WINDOW_SCHEMA.names == list(module.WINDOW_COLUMNS)
+    assert not list(out.glob("**/*.tmp"))
+
+
+def test_fractional_window_length_gets_its_own_file_name(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0.5", "--out-dir", str(out)).returncode == 0
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0.9", "--out-dir", str(out)).returncode == 0
+    names = sorted(path.name for path in (out / "edges").iterdir())
+    assert names == ["d_w0.5.parquet", "d_w0.9.parquet"]
+
+
+def test_unreadable_pcap_leaves_no_output_directories(tmp_path):
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(tmp_path / "missing.pcap"), "--day", "d", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert not out.exists()
+
+
+def test_invalid_arguments_are_rejected_before_any_work(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0", "--out-dir", str(out)).returncode != 0
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--max-packets", "-1", "--out-dir", str(out)).returncode != 0
+    assert not out.exists()

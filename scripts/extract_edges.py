@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import os
 import sys
 import time
 from pathlib import Path
@@ -21,7 +22,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from specad.io_pcap import iter_packets  # noqa: E402
-from specad.windowing import WINDOW_COLUMNS, iter_window_aggregates  # noqa: E402
+from specad.windowing import WINDOW_COLUMNS, WINDOW_DTYPES, iter_window_aggregates  # noqa: E402
 
 EDGE_SCHEMA = pa.schema(
     [
@@ -34,20 +35,10 @@ EDGE_SCHEMA = pa.schema(
     ]
 )
 
-WINDOW_SCHEMA = pa.schema(
-    [
-        ("window_id", pa.int32()),
-        ("win_start_ts", pa.float64()),
-        ("packets", pa.int64()),
-        ("bytes", pa.int64()),
-        ("n_nodes", pa.int32()),
-        ("n_edges", pa.int32()),
-        ("entropy_src", pa.float64()),
-        ("entropy_dst", pa.float64()),
-        ("late_packets", pa.int32()),
-        ("self_loop_packets", pa.int32()),
-    ]
-)
+ARROW_BY_DTYPE = {"int32": pa.int32(), "int64": pa.int64(), "float64": pa.float64()}
+
+# схема походить від WINDOW_DTYPES, щоб не розходитися з контрактом двома списками
+WINDOW_SCHEMA = pa.schema([(name, ARROW_BY_DTYPE[dtype]) for name, dtype in WINDOW_DTYPES.items()])
 
 
 def main() -> None:
@@ -63,6 +54,10 @@ def main() -> None:
         help="обробити лише перші N пакетів (0 — усі); для швидких перевірок",
     )
     args = ap.parse_args()
+    if args.dt <= 0:
+        ap.error("--dt має бути додатним")
+    if args.max_packets < 0:
+        ap.error("--max-packets не може бути від'ємним")
 
     records = iter_packets(args.pcap)
     if args.max_packets:
@@ -84,9 +79,15 @@ def main() -> None:
     edges_path = out_dir / "edges" / f"{tag}.parquet"
     windows_path = out_dir / "windows" / f"{tag}.parquet"
 
+    # пишемо у тимчасові файли й перейменовуємо в кінці: інакше збій на середині
+    # лишав би половинчасту таблицю ребер під кінцевим іменем, і вона б тихо
+    # поєдналася зі старою таблицею вікон від попереднього прогону
+    edges_tmp = edges_path.with_name(edges_path.name + ".tmp")
+    windows_tmp = windows_path.with_name(windows_path.name + ".tmp")
+
     summaries: list[dict] = []
     started = time.monotonic()
-    with pq.ParquetWriter(edges_path, EDGE_SCHEMA, compression="zstd") as writer:
+    with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
         for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
             if len(edges_df):
                 writer.write_table(pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False))
@@ -99,12 +100,14 @@ def main() -> None:
                     flush=True,
                 )
 
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
     pq.write_table(
         pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
-        windows_path,
+        windows_tmp,
         compression="zstd",
     )
+    os.replace(edges_tmp, edges_path)
+    os.replace(windows_tmp, windows_path)
     total_late = int(windows["late_packets"].sum())
     print(
         f"готово: {len(windows)} вікон, {int(windows['packets'].sum())} пакетів, "

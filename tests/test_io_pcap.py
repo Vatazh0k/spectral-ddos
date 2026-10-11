@@ -1,4 +1,5 @@
 """Читання PCAP: беремо лише IPv4, решту пропускаємо."""
+import inspect
 import socket
 
 import dpkt
@@ -64,4 +65,16 @@ def test_is_a_generator_not_a_list(tmp_path):
     p = tmp_path / "sample.pcap"
     write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
     gen = iter_packets(p)
+    assert inspect.isgenerator(gen)
     assert next(gen)[1] == ip_to_int("10.0.0.1")
+
+
+def test_truncated_tail_is_treated_as_end_of_file(tmp_path, capsys):
+    # одна зіпсована кінцівка не повинна валити багатогодинний прохід по денному PCAP
+    p = tmp_path / "truncated.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    with open(p, "ab") as fh:
+        fh.write(b"\x00\x01\x02\x03\x04\x05\x06")
+    records = list(iter_packets(p))
+    assert len(records) == 1
+    assert "обривається" in capsys.readouterr().err
