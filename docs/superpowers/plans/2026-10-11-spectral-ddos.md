@@ -5601,6 +5601,348 @@ git commit -m "Параметри в артефактах, незалежні se
 
 ---
 
+### Задача 18: решта зауважень рецензії
+
+**Файли:**
+- Змінити: `src/specad/spectral.py` (`top_eigenpairs`)
+- Змінити: `src/specad/features.py` (один розклад замість двох)
+- Змінити: `src/specad/graph.py` (докстрінг про дублікати)
+- Змінити: `src/specad/labels.py` (`estimate_tz_offset`: перевірка покриття)
+- Змінити: `src/specad/pipeline.py` (перевірка довжини міток, прибрати невикористаний імпорт)
+- Змінити: `src/specad/experiments.py` (імпорт на рівні модуля, `cost_table` best-of-3)
+- Змінити: `src/specad/__init__.py` (застарілий `__all__`)
+- Змінити: `scripts/extract_edges.py` (чисте повідомлення замість трейсбека)
+- Змінити: `scripts/compute_features.py` (зсув не потрібен для інжекції)
+- Змінити: `pyproject.toml` (`filterwarnings`)
+- Тест: `tests/test_spectral.py`, `tests/test_features.py`, `tests/test_labels.py`,
+  `tests/test_pipeline.py`, `tests/test_experiments.py`, `tests/test_extract_edges_cli.py`
+
+**Чому.** Дрібні зауваження фінальної рецензії й задачі 17, кожне з власною причиною:
+
+1. `window_features` робив два незалежні розклади `A_bin`: один для λ₁ і v₁, другий для λ₂.
+   Тому `lambda1_bin` і λ₁ у `gap_bin` могли відрізнятися на похибку методу, а вартість вікна
+   була на третину вищою — і саме вона йде в E4 як «вартість обчислення ознак».
+2. `estimate_tz_offset` міг віддати кандидата, у якого розмічене лише одне вікно з піком: відношення
+   вийшло б високим, а розмітка — майже порожньою. Тепер кандидати з покриттям, набагато меншим за
+   очікуване, відкидаються.
+3. Строгість збірки (`-W error`) ніде не була зафіксована: наступний прогін без прапорця її не мав би.
+4. `--tz-offset` вимагався навіть для інжекції на дні з назвою з датасету, хоча там зсув не
+   використовується.
+5. Виняток про не-Ethernet виходив трейсбеком замість повідомлення.
+6. `cost_table` міряв одне необігріте виконання на вікно, а число подається в роботі як вартість.
+7. `compute_feature_table` не перевіряв довжину масиву міток: розбіжність давала б `IndexError`
+   десь у середині циклу або тихе зсунення.
+8. Дрібний мотлох: застарілий `__all__`, невикористаний імпорт `Iterable`, імпорт
+   `choose_start_windows` усередині функції, недокументоване сумування дублікатів ваг.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_spectral.py`:
+
+```python
+def test_top_eigenpairs_returns_values_and_vectors_consistently():
+    # один розклад замість двох: λ₁ у gap і λ₁ окремо мусять бути тим самим числом
+    A = star(300)
+    vals, vecs = spectral.top_eigenpairs(A, k=2)
+    assert vals.shape == (2,) and vecs.shape == (A.shape[0], 2)
+    assert np.isclose(vals[0], np.sqrt(300), rtol=1e-6)
+    assert np.isclose(vals[1], 0.0, atol=1e-6)
+    assert np.isclose(np.linalg.norm(vecs[:, 0]), 1.0)
+    # вектор справді власний: A v = λ v
+    assert np.allclose(A @ vecs[:, 0], vals[0] * vecs[:, 0], atol=1e-6)
+```
+
+Додати в `tests/test_features.py`:
+
+```python
+def test_lambda1_and_gap_come_from_the_same_decomposition():
+    f = window_features(star_edges(300))
+    # gap = λ₁ − λ₂, а λ₂ зірки дорівнює нулю, тож обидва числа мусять збігатися точно
+    assert f["gap_bin"] == f["lambda1_bin"]
+```
+
+Додати в `tests/test_labels.py`:
+
+```python
+def test_estimate_tz_offset_rejects_a_candidate_with_almost_no_coverage():
+    from specad.labels import estimate_tz_offset
+
+    # інтервал на 20 хвилин при вікні 30 с мусить покривати близько 40 вікон; кандидат,
+    # у якого розмічене одне вікно з піком, не може перемогти лише через високе відношення
+    true_offset = -3.0
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:20", VICTIM),)
+    n = 200
+    base = ts_of("2017-07-05 09:30", true_offset)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(n, dtype=np.int32),
+            "win_start_ts": base + DT * np.arange(n),
+            "packets": np.full(n, 10, dtype=np.int64),
+        }
+    )
+    attacked = (windows["win_start_ts"] >= ts_of("2017-07-05 10:00", true_offset)) & (
+        windows["win_start_ts"] < ts_of("2017-07-05 10:20", true_offset)
+    )
+    v, other = ip_to_int(VICTIM), ip_to_int("10.0.0.9")
+    edges = pd.DataFrame(
+        {
+            "window_id": windows["window_id"].to_numpy(),
+            "ip_a": np.full(n, min(v, other), dtype=np.uint32),
+            "ip_b": np.full(n, max(v, other), dtype=np.uint32),
+            "packets": np.where(attacked, 5000, 10).astype(np.int32),
+        }
+    )
+    best, scan = estimate_tz_offset(edges, windows, intervals, dt=DT)
+    assert np.isclose(best, true_offset)
+    # кандидати з майже нульовим покриттям узагалі не розглядаються
+    assert (scan.loc[scan["ratio"] > 0, "labelled_windows"] >= 20).all()
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_label_length_mismatch_is_rejected():
+    edges, windows = background(5)
+    with pytest.raises(ValueError, match="міток"):
+        compute_feature_table(edges, windows, labels=np.zeros(3, dtype=np.int8))
+
+
+def test_victim_top3_is_stored_as_a_list_column(tmp_path):
+    edges, windows = background(3)
+    path = tmp_path / "f.parquet"
+    compute_feature_table(edges, windows).to_parquet(path, index=False)
+    import pyarrow.parquet as pq
+
+    field = pq.read_schema(path).field("victim_top3")
+    assert str(field.type) == "list<element: int64>"
+```
+
+(і `import pytest` до імпортів файлу, якщо його там ще немає)
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_cost_table_takes_the_best_of_several_runs():
+    edges, _ = background(5)
+    table = cost_table(edges, weight="log", repeats=3)
+    assert len(table) == 5
+    assert (table["seconds"] > 0).all()
+    # найкраще з трьох не може бути гіршим за одне необігріте вимірювання
+    assert table["seconds"].max() < 1.0
+```
+
+Додати в `tests/test_extract_edges_cli.py`:
+
+```python
+def test_non_ethernet_capture_fails_with_a_clear_message(tmp_path):
+    pcap = tmp_path / "raw.pcap"
+    with open(pcap, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh, linktype=dpkt.pcap.DLT_RAW)
+        writer.writepkt(b"\x45\x00\x00\x14" + b"\x00" * 16, ts=1.0)
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert "Ethernet" in proc.stderr
+    assert "Traceback" not in proc.stderr
+```
+
+(і `import dpkt` до імпортів файлу)
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: `ImportError` для `top_eigenpairs`, нерівність λ₁ і gap, `TypeError` про `repeats`,
+відсутні винятки в тестах міток і довжини, трейсбек у виводі CLI.
+
+- [ ] **Крок 3: Додати `top_eigenpairs` у `src/specad/spectral.py`**
+
+```python
+def top_eigenpairs(A: sp.spmatrix, k: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """k найбільших власних значень і відповідні вектори, значення за спаданням.
+
+    Один розклад замість двох: інакше λ₁ окремо і λ₁ усередині спектрального проміжку
+    приходять із різних викликів і можуть відрізнятися на похибку методу, а вартість
+    обчислення вікна зростає на третину.
+    """
+    n = A.shape[0]
+    if n == 0:
+        return np.zeros(k), np.zeros((0, k))
+    if n <= DENSE_LIMIT or k >= n - 1:
+        vals, vecs = np.linalg.eigh(A.toarray().astype(np.float64))
+        vals, vecs = vals[::-1], vecs[:, ::-1]
+    else:
+        vals, vecs = eigsh(A.astype(np.float64), k=k, which="LA", v0=_start_vector(n))
+        order = np.argsort(vals)[::-1]
+        vals, vecs = vals[order], vecs[:, order]
+    out_vals = np.zeros(k)
+    out_vecs = np.zeros((n, k))
+    m = min(k, vals.size)
+    out_vals[:m] = vals[:m]
+    out_vecs[:, :m] = vecs[:, :m]
+    return out_vals, out_vecs
+```
+
+- [ ] **Крок 4: Один розклад у `src/specad/features.py`**
+
+У `window_features` замінити два виклики:
+
+```python
+    vals, vecs = spectral.top_eigenpairs(A_bin, k=2)
+    lam1_bin = float(vals[0])
+    v1 = vecs[:, 0] if A_bin.shape[0] else np.zeros(0)
+```
+
+а поля словника стають:
+
+```python
+        "lambda1_bin": lam1_bin,
+        "lambda1_w": float(spectral.top_eigenvalues(A_w, k=1)[0]),
+        "gap_bin": float(vals[0] - vals[1]),
+```
+
+- [ ] **Крок 5: Докстрінг про дублікати в `src/specad/graph.py`**
+
+До докстрінга `build_adjacency` додати абзац:
+
+```
+    Контракт даних не допускає двох рядків на ту саму пару, але якщо вони трапляться,
+    ваги `log` і `raw` складуться (log(1+p₁)+log(1+p₂), а не log(1+p₁+p₂)), а `bin`
+    лишиться одиницею. Окремої перевірки тут немає: вона коштувала б групування на
+    кожному вікні, а джерело рядків — етап 1, який видає по одному рядку на пару.
+```
+
+- [ ] **Крок 6: Перевірка покриття в `estimate_tz_offset` (`src/specad/labels.py`)**
+
+Перед циклом по кандидатах:
+
+```python
+    # очікуване покриття: сумарна тривалість інтервалів, поділена на довжину вікна.
+    # Кандидат, у якого розмічене одне-два вікна з піком, дасть високе відношення на
+    # майже порожній розмітці, тому такі кандидати не розглядаємо
+    span = sum(
+        _to_unix(iv.end, 0.0) - _to_unix(iv.start, 0.0) for iv in intervals
+    )
+    min_labelled = max(1, int(0.5 * span / dt))
+```
+
+а обчислення відношення — з додатковою умовою:
+
+```python
+        ratio = (
+            float(inside.mean() / outside.mean())
+            if inside.size >= min_labelled and outside.size and outside.mean() > 0
+            else 0.0
+        )
+```
+
+- [ ] **Крок 7: Перевірка довжини міток у `src/specad/pipeline.py`**
+
+На початку `compute_feature_table`:
+
+```python
+    if labels is not None and len(labels) != len(windows):
+        raise ValueError(
+            f"довжина масиву міток ({len(labels)}) не дорівнює кількості вікон ({len(windows)})"
+        )
+```
+
+Там само прибрати невикористаний імпорт `Iterable`.
+
+- [ ] **Крок 8: `cost_table` best-of-N у `src/specad/experiments.py`**
+
+```python
+def cost_table(edges: pd.DataFrame, weight: str = "log", repeats: int = 3) -> pd.DataFrame:
+    """E4: час обчислення ознак одного вікна залежно від його розміру.
+
+    Беремо найкраще з repeats вимірювань після одного обігрівального: одиничне необігріте
+    виконання містить витрати на перший дотик до даних, а число подається в роботі як
+    вартість вікна.
+    """
+    rows: list[dict] = []
+    for wid, group in edges.groupby("window_id"):
+        feats = window_features(group, weight=weight)  # обігрів
+        best = float("inf")
+        for _ in range(repeats):
+            started = time.perf_counter()
+            window_features(group, weight=weight)
+            best = min(best, time.perf_counter() - started)
+        rows.append(
+            {
+                "window_id": int(wid),
+                "n_nodes": feats["n_nodes"],
+                "n_edges": feats["n_edges"],
+                "seconds": best,
+            }
+        )
+    return pd.DataFrame(rows)
+```
+
+Імпорт `choose_start_windows` переноситься з тіла `sensitivity_table` до імпортів модуля:
+
+```python
+from .injection import choose_start_windows, config_for
+```
+
+- [ ] **Крок 9: Дрібниці в решті файлів**
+
+`src/specad/__init__.py`:
+
+```python
+"""Виявлення DDoS/DoS-аномалій спектральними методами теорії графів."""
+```
+
+(рядок `__all__` прибрати: він перелічував лише один модуль із дванадцяти)
+
+`scripts/extract_edges.py` — чисте повідомлення замість трейсбека: обгорнути обробку
+
+```python
+    try:
+        first = next(records)
+    except StopIteration:
+        raise SystemExit("у файлі немає IPv4-пакетів")
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+```
+
+`scripts/compute_features.py` — зсув не потрібен для інжекції:
+
+```python
+    if args.day in CICIDS2017 and not args.inject and args.tz_offset is None:
+        ap.error(
+            "--tz-offset обов'язковий разом із --day: зсув вимірюють "
+            "(scripts/check_timezone.py), а не вгадують"
+        )
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
+```
+
+- [ ] **Крок 10: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: уся збірка проходить (прапорець `-W error` більше не потрібен, бо строгість тепер у
+`pyproject.toml`).
+
+- [ ] **Крок 11: Коміт**
+
+```bash
+git add src/specad scripts tests pyproject.toml
+git commit -m "Закрито дрібні зауваження фінальної рецензії" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
