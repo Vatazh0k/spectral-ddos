@@ -109,7 +109,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
 ```
 
 - [ ] **Крок 2: Створити venv і встановити залежності**
