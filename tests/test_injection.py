@@ -1,0 +1,102 @@
+"""Синтетична інжекція DDoS на рівні агрегатів ребер вікна."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from specad.injection import (
+    SCENARIO_DEFAULTS,
+    bot_ips,
+    choose_start_windows,
+    config_for,
+    inject,
+)
+from specad.ipaddr import ip_to_int
+
+VICTIM = ip_to_int("192.168.10.50")
+
+
+def background(n_windows: int = 10) -> pd.DataFrame:
+    """Простий фон: у кожному вікні одне ребро 10.0.0.1 ↔ жертва на 100 пакетів."""
+    a = min(ip_to_int("10.0.0.1"), VICTIM)
+    b = max(ip_to_int("10.0.0.1"), VICTIM)
+    return pd.DataFrame(
+        {
+            "window_id": np.arange(n_windows, dtype=np.int32),
+            "win_start_ts": 1000.0 + 30.0 * np.arange(n_windows),
+            "ip_a": np.full(n_windows, a, dtype=np.uint32),
+            "ip_b": np.full(n_windows, b, dtype=np.uint32),
+            "packets": np.full(n_windows, 100, dtype=np.int32),
+            "bytes": np.full(n_windows, 60000, dtype=np.int64),
+        }
+    )
+
+
+def test_bot_ips_are_unique_and_outside_background():
+    exclude = {ip_to_int("198.18.0.7")}
+    ips = bot_ips(500, seed=0, exclude=exclude)
+    assert ips.size == 500
+    assert len(set(ips.tolist())) == 500
+    assert ip_to_int("198.18.0.7") not in set(ips.tolist())
+    lo, hi = ip_to_int("198.18.0.0"), ip_to_int("198.19.255.255")
+    assert all(lo <= int(ip) <= hi for ip in ips)
+
+
+def test_bot_ips_are_reproducible():
+    assert bot_ips(50, seed=7, exclude=set()).tolist() == bot_ips(50, seed=7, exclude=set()).tolist()
+    assert bot_ips(50, seed=7, exclude=set()).tolist() != bot_ips(50, seed=8, exclude=set()).tolist()
+
+
+def test_inject_adds_one_edge_per_bot_in_each_affected_window():
+    cfg = config_for("S1", n_bots=40, victim=VICTIM, duration=2)
+    out = inject(background(), cfg, start_window=3, median_packets=100.0)
+    added = out[out["ip_a"].isin(bot_ips(40, cfg.seed, set())) | out["ip_b"].isin(bot_ips(40, cfg.seed, set()))]
+    assert sorted(added["window_id"].unique().tolist()) == [3, 4]
+    assert len(added) == 80
+    assert len(out) == len(background()) + 80
+
+
+def test_injected_volume_follows_volume_ratio():
+    cfg = config_for("S1", n_bots=20, victim=VICTIM, volume_ratio=2.0)
+    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    extra = out[out["window_id"] == 0]["packets"].sum() - 100
+    assert 0.8 * 200 <= extra <= 1.2 * 200
+
+
+def test_stealth_scenario_adds_little_volume_but_many_nodes():
+    # медіана фону тут велика, інакше 200 ботів по одному пакету самі собою дають обсяг
+    # більший за 0.2× медіани: менше ніж один пакет на бота не буває
+    cfg = config_for("S2", n_bots=200, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=100_000.0)
+    w0 = out[out["window_id"] == 0]
+    assert len(w0) == 201
+    added = w0["packets"].sum() - 100
+    assert added <= 0.2 * 100_000  # обсяг у межах сценарію S2
+    assert added >= 200  # але кожен бот дає хоча б один пакет
+
+def test_spoofed_scenario_gives_one_or_two_packets_per_bot():
+    cfg = config_for("S4", n_bots=1000, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=100.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] <= 2)]
+    assert len(injected) == 1000
+    assert injected["packets"].max() <= 2
+
+
+def test_canonical_edge_order_is_preserved():
+    cfg = config_for("S1", n_bots=10, victim=VICTIM)
+    out = inject(background(), cfg, start_window=1, median_packets=100.0)
+    assert (out["ip_a"] < out["ip_b"]).all()
+    assert str(out["ip_a"].dtype) == "uint32" and str(out["packets"].dtype) == "int32"
+
+
+def test_choose_start_windows_is_reproducible_and_fits_inside_the_day():
+    windows = pd.DataFrame({"window_id": np.arange(100, dtype=np.int32)})
+    first = choose_start_windows(windows, n_positions=20, duration=3, seed=0)
+    assert first == choose_start_windows(windows, n_positions=20, duration=3, seed=0)
+    assert len(first) == 20 and len(set(first)) == 20
+    assert max(first) <= 97
+
+
+def test_unknown_scenario_is_rejected():
+    with pytest.raises(ValueError):
+        config_for("S9", n_bots=10, victim=VICTIM)
+    assert set(SCENARIO_DEFAULTS) == {"S1", "S2", "S3", "S4"}

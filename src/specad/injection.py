@@ -1,0 +1,122 @@
+"""Синтетична інжекція DDoS на рівні агрегатів ребер вікна.
+
+Інжекція працює не з пакетами, а з уже агрегованими ребрами: для моделі графа це
+еквівалентно, але значно простіше й швидше. Сценарії S1–S4 описані в специфікації,
+розділ 5.2. IP ботів беруться з 198.18.0.0/15 (benchmarking range за RFC 2544),
+якого в реальному трафіку немає.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+import pandas as pd
+
+from .ipaddr import ip_to_int
+
+BOT_NET_START = ip_to_int("198.18.0.0")
+BOT_NET_SIZE = 1 << 17
+
+SCENARIO_DEFAULTS: dict[str, dict] = {
+    "S1": {"volume_ratio": 1.0, "bytes_per_packet": 500, "max_packets_per_bot": 0},
+    "S2": {"volume_ratio": 0.2, "bytes_per_packet": 500, "max_packets_per_bot": 5},
+    "S3": {"volume_ratio": 2.0, "bytes_per_packet": 1500, "max_packets_per_bot": 0},
+    "S4": {"volume_ratio": 0.5, "bytes_per_packet": 64, "max_packets_per_bot": 2},
+}
+"""Типові параметри сценаріїв; max_packets_per_bot = 0 означає «без обмеження»."""
+
+
+@dataclass(frozen=True)
+class InjectionConfig:
+    """Конфігурація однієї інжекції."""
+
+    scenario: str
+    n_bots: int
+    victim: int
+    volume_ratio: float
+    duration: int = 1
+    bytes_per_packet: int = 500
+    max_packets_per_bot: int = 0
+    seed: int = 0
+
+
+def config_for(scenario: str, n_bots: int, victim: int, **overrides) -> InjectionConfig:
+    """Конфігурація сценарію з типовими параметрами, які можна перекрити."""
+    if scenario not in SCENARIO_DEFAULTS:
+        raise ValueError(f"невідомий сценарій: {scenario!r}, очікується один з {sorted(SCENARIO_DEFAULTS)}")
+    base = InjectionConfig(scenario=scenario, n_bots=n_bots, victim=victim, **SCENARIO_DEFAULTS[scenario])
+    return replace(base, **overrides) if overrides else base
+
+
+def bot_ips(n_bots: int, seed: int, exclude: set[int]) -> np.ndarray:
+    """n_bots різних IP з 198.18.0.0/15, жодного з exclude. Відтворювано за seed."""
+    rng = np.random.default_rng(seed)
+    chosen: list[int] = []
+    seen: set[int] = set()
+    while len(chosen) < n_bots:
+        batch = BOT_NET_START + rng.integers(0, BOT_NET_SIZE, size=max(n_bots - len(chosen), 16))
+        for ip in batch.tolist():
+            if ip in seen or ip in exclude:
+                continue
+            seen.add(ip)
+            chosen.append(ip)
+            if len(chosen) == n_bots:
+                break
+    return np.array(chosen, dtype=np.uint32)
+
+
+def choose_start_windows(
+    windows: pd.DataFrame, n_positions: int, duration: int, seed: int
+) -> list[int]:
+    """n_positions різних початкових вікон так, щоб атака вміщалася в день."""
+    ids = np.sort(windows["window_id"].to_numpy())
+    usable = ids[: max(len(ids) - duration + 1, 1)]
+    if n_positions > len(usable):
+        raise ValueError(f"позицій {n_positions} більше, ніж доступних вікон {len(usable)}")
+    rng = np.random.default_rng(seed)
+    picked = rng.choice(usable, size=n_positions, replace=False)
+    return sorted(int(x) for x in picked)
+
+
+def _packets_per_bot(cfg: InjectionConfig, median_packets: float) -> int:
+    total = max(cfg.n_bots, int(round(cfg.volume_ratio * median_packets)))
+    per_bot = max(1, total // cfg.n_bots)
+    if cfg.max_packets_per_bot:
+        per_bot = min(per_bot, cfg.max_packets_per_bot)
+    return per_bot
+
+
+def inject(
+    edges: pd.DataFrame, cfg: InjectionConfig, start_window: int, median_packets: float
+) -> pd.DataFrame:
+    """Копія edges із доданими ребрами бот→жертва у вікнах [start_window, +duration)."""
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    bots = bot_ips(cfg.n_bots, cfg.seed, exclude)
+    per_bot = _packets_per_bot(cfg, median_packets)
+    victim = np.uint32(cfg.victim)
+
+    ts_by_window = (
+        edges.drop_duplicates("window_id").set_index("window_id")["win_start_ts"].to_dict()
+    )
+    frames = [edges]
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в агрегатах ребер")
+        a = np.minimum(bots, victim)
+        b = np.maximum(bots, victim)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "window_id": np.full(cfg.n_bots, wid, dtype=np.int32),
+                    "win_start_ts": np.full(cfg.n_bots, ts_by_window[wid], dtype=np.float64),
+                    "ip_a": a.astype(np.uint32),
+                    "ip_b": b.astype(np.uint32),
+                    "packets": np.full(cfg.n_bots, per_bot, dtype=np.int32),
+                    "bytes": np.full(cfg.n_bots, per_bot * cfg.bytes_per_packet, dtype=np.int64),
+                }
+            )
+        )
+    out = pd.concat(frames, ignore_index=True)
+    return out.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
