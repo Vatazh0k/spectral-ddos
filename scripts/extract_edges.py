@@ -64,13 +64,6 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    out_dir = Path(args.out_dir)
-    (out_dir / "edges").mkdir(parents=True, exist_ok=True)
-    (out_dir / "windows").mkdir(parents=True, exist_ok=True)
-    tag = f"{args.day}_w{int(args.dt)}"
-    edges_path = out_dir / "edges" / f"{tag}.parquet"
-    windows_path = out_dir / "windows" / f"{tag}.parquet"
-
     records = iter_packets(args.pcap)
     if args.max_packets:
         records = itertools.islice(records, args.max_packets)
@@ -80,6 +73,16 @@ def main() -> None:
         raise SystemExit("у файлі немає IPv4-пакетів")
     ts0 = first[0]
     records = itertools.chain([first], records)
+
+    # каталоги створюємо лише після того, як файл справді читається: інакше
+    # хибний шлях до PCAP лишав би по собі порожні edges/ і windows/
+    out_dir = Path(args.out_dir)
+    (out_dir / "edges").mkdir(parents=True, exist_ok=True)
+    (out_dir / "windows").mkdir(parents=True, exist_ok=True)
+    # :g, а не int(): інакше --dt 0.5 і --dt 0.9 дали б однакову назву файлу
+    tag = f"{args.day}_w{args.dt:g}"
+    edges_path = out_dir / "edges" / f"{tag}.parquet"
+    windows_path = out_dir / "windows" / f"{tag}.parquet"
 
     summaries: list[dict] = []
     started = time.monotonic()
