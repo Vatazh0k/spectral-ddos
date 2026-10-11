@@ -1963,6 +1963,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from specad.ipaddr import ip_to_int
 from specad.labels import (
@@ -3478,6 +3479,62 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert (tmp_path / "figures" / "E1.pdf").exists()
 
 
+def test_e2_writes_metrics_for_every_detector(tmp_path):
+    # E2 і E3 дають головні числа роботи, тож їх шлях теж має бути під тестом
+    from specad.injection import config_for
+    from specad.ipaddr import ip_to_int
+    from specad.pipeline import compute_feature_table, inject_many
+
+    edges, windows = background(40)
+    victim = ip_to_int("192.168.10.50")
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=200, victim=victim)
+    attacked_edges, labels = inject_many(edges, windows, cfg, positions=[30])
+    attacked = compute_feature_table(attacked_edges, windows, labels=labels)
+    clean_path = tmp_path / "clean.parquet"
+    attacked_path = tmp_path / "attacked.parquet"
+    clean.to_parquet(clean_path, index=False)
+    attacked.to_parquet(attacked_path, index=False)
+
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E2",
+        "--normal-features", str(clean_path),
+        "--features", str(attacked_path),
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E2.csv")
+    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2"]
+    assert {"precision", "recall", "f1", "fpr", "mean_delay_windows"} <= set(table.columns)
+    assert (tmp_path / "figures" / "E2.pdf").exists()
+
+
+def test_e3_covers_weight_ablations_and_leave_one_out(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E3",
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S1",
+        "--n-bots-grid", "10,100",
+        "--positions", "3",
+        "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E3.csv")
+    assert set(table["ablation"]) == {"weight=bin", "weight=log", "weight=raw", "leave-one-out"}
+    assert table["dt_label"].unique().tolist() == [30]
+    assert (tmp_path / "figures" / "E3.pdf").exists()
+
+
 def test_e4_writes_cost_table_and_figure(tmp_path):
     edges_path, windows_path = prepare(tmp_path)
     cmd = [
@@ -3550,7 +3607,6 @@ from specad.experiments import (  # noqa: E402
     sensitivity_table,
 )
 from specad.ipaddr import ip_to_int  # noqa: E402
-from specad.pipeline import compute_feature_table  # noqa: E402
 
 
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
@@ -3732,7 +3788,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_run_experiments_cli.py -q
 ```
 
-Очікується: `2 passed`.
+Очікується: `4 passed`.
 
 - [ ] **Крок 5: Запустити весь набір тестів**
 
@@ -3800,6 +3856,33 @@ def test_estimate_tz_offset_recovers_a_known_shift():
     assert np.isclose(best, true_offset)
     assert set(scan.columns) == {"tz_offset_hours", "ratio", "labelled_windows"}
     assert scan["ratio"].max() > 10.0
+
+
+def test_estimate_tz_offset_refuses_when_the_victim_is_absent():
+    # саме цей випадок перевірка й має ловити: IP жертви в константах не той, що в
+    # завантаженому датасеті. Без неї функція повертала б −12 годин, і це виглядало б
+    # як правдоподібна відповідь
+    from specad.labels import estimate_tz_offset
+
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:05", VICTIM),)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(4, dtype=np.int32),
+            "win_start_ts": ts_of("2017-07-05 09:50", -3.0) + DT * np.arange(4),
+            "packets": np.full(4, 10, dtype=np.int64),
+        }
+    )
+    other = ip_to_int("10.0.0.1")
+    edges = pd.DataFrame(
+        {
+            "window_id": np.zeros(1, dtype=np.int32),
+            "ip_a": np.array([other], dtype=np.uint32),
+            "ip_b": np.array([other + 1], dtype=np.uint32),
+            "packets": np.array([5], dtype=np.int32),
+        }
+    )
+    with pytest.raises(ValueError, match="жертви"):
+        estimate_tz_offset(edges, windows, intervals, dt=DT)
 ```
 
 - [ ] **Крок 2: Запустити тест, переконатися, що падає**
@@ -3855,6 +3938,13 @@ def estimate_tz_offset(
             }
         )
     scan = pd.DataFrame(rows)
+    if scan["ratio"].max() <= 0.0:
+        # без цієї перевірки функція повернула б −12 годин (перший кандидат) і виглядала б
+        # як правдоподібна відповідь, хоча насправді міряти нічого
+        raise ValueError(
+            f"трафіку до жертви {victim_ip} у файлі немає, зсув виміряти неможливо: "
+            "найімовірніше, IP жертви в CICIDS2017 не відповідає завантаженому датасету"
+        )
     best = float(scan.loc[scan["ratio"].idxmax(), "tz_offset_hours"])
     return best, scan
 ```
@@ -3905,7 +3995,11 @@ def main() -> None:
     print(f"\nнайкращий зсув: {best:+.1f} год")
     print("використовуйте його як --tz-offset у scripts/compute_features.py")
 
-    rate = victim_packet_rate(edges, intervals[0].victim)
+    # reindex за таблицею вікон: víctim_packet_rate пропускає вікна без жертви,
+    # і без цього на графіку вони з'єдналися б лінією замість нулів
+    rate = victim_packet_rate(edges, intervals[0].victim).reindex(
+        windows["window_id"], fill_value=0
+    )
     fig, axes = plt.subplots(2, 1, figsize=(8, 6))
     axes[0].plot(rate.index, rate.to_numpy())
     axes[0].set_title(f"пакети до жертви {intervals[0].victim} ({args.day})")
@@ -3932,7 +4026,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_labels.py -q
 ```
 
-Очікується: `6 passed`.
+Очікується: `10 passed`.
 
 - [ ] **Крок 6: Коміт**
 
