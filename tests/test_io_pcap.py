@@ -1,0 +1,67 @@
+"""Читання PCAP: беремо лише IPv4, решту пропускаємо."""
+import socket
+
+import dpkt
+
+from specad.io_pcap import iter_packets
+from specad.ipaddr import ip_to_int
+
+
+def ip_packet(src: str, dst: str) -> bytes:
+    ip = dpkt.ip.IP(
+        src=socket.inet_aton(src),
+        dst=socket.inet_aton(dst),
+        p=dpkt.ip.IP_PROTO_TCP,
+        data=dpkt.tcp.TCP(sport=40000, dport=80),
+    )
+    ip.len = len(bytes(ip))
+    eth = dpkt.ethernet.Ethernet(
+        src=b"\x00\x01\x02\x03\x04\x05",
+        dst=b"\x06\x07\x08\x09\x0a\x0b",
+        type=dpkt.ethernet.ETH_TYPE_IP,
+        data=ip,
+    )
+    return bytes(eth)
+
+
+def arp_packet() -> bytes:
+    eth = dpkt.ethernet.Ethernet(
+        src=b"\x00\x01\x02\x03\x04\x05",
+        dst=b"\xff\xff\xff\xff\xff\xff",
+        type=dpkt.ethernet.ETH_TYPE_ARP,
+        data=dpkt.arp.ARP(),
+    )
+    return bytes(eth)
+
+
+def write_pcap(path, packets):
+    with open(path, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh)
+        for ts, buf in packets:
+            writer.writepkt(buf, ts=ts)
+
+
+def test_reads_ipv4_and_skips_arp(tmp_path):
+    p = tmp_path / "sample.pcap"
+    write_pcap(
+        p,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1000.5, arp_packet()),
+            (1001.0, ip_packet("10.0.0.2", "10.0.0.1")),
+        ],
+    )
+    records = list(iter_packets(p))
+    assert len(records) == 2
+    ts, src, dst, length = records[0]
+    assert ts == 1000.0
+    assert src == ip_to_int("10.0.0.1") and dst == ip_to_int("10.0.0.2")
+    assert length == len(ip_packet("10.0.0.1", "10.0.0.2"))
+    assert records[1][1] == ip_to_int("10.0.0.2")
+
+
+def test_is_a_generator_not_a_list(tmp_path):
+    p = tmp_path / "sample.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    gen = iter_packets(p)
+    assert next(gen)[1] == ip_to_int("10.0.0.1")
