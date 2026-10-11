@@ -776,6 +776,7 @@ git commit -m "Додано побудову матриці суміжності
 ```python
 """Агрегація пакетів у ребра вікон і підсумки вікон."""
 import numpy as np
+import pytest
 
 from specad.ipaddr import ip_to_int
 from specad.windowing import aggregate, iter_window_aggregates, shannon_entropy
@@ -847,6 +848,44 @@ def test_late_packet_is_counted_in_current_window_and_tallied():
     assert windows.iloc[0]["late_packets"] == 1
     assert windows.iloc[0]["packets"] == 2
     assert sorted(edges["ip_b"].tolist()) == sorted([B, C])
+    # ребро запізнілого пакета має лежати саме в поточному вікні
+    assert edges["window_id"].tolist() == [1, 1]
+    assert windows.iloc[0]["n_edges"] == 2
+
+
+def test_n_nodes_counts_only_vertices_of_the_graph():
+    # адреса, яка лише надсилала пакети сама собі, вершиною графа не стає
+    edges, windows = aggregate(
+        [(1000.0, A, B, 10), (1001.0, C, C, 10)], ts0=TS0, dt=DT
+    )
+    assert len(edges) == 1
+    w = windows.iloc[0]
+    assert w["n_nodes"] == 2 and w["n_edges"] == 1
+    assert w["self_loop_packets"] == 1
+
+
+def test_entropies_include_self_loop_packets():
+    # петля ребра не дає, але в розподілах адрес джерела й отримувача присутня
+    _, windows = aggregate([(1000.0, A, A, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
+    w = windows.iloc[0]
+    assert np.isclose(w["entropy_src"], 0.0)  # джерело завжди A
+    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі A і B по разу
+
+
+def test_absurd_time_gap_is_rejected_instead_of_making_millions_of_windows():
+    records = [(1000.0, A, B, 1), (1000.0 + DT * 20_000, A, B, 1)]
+    with pytest.raises(ValueError, match="порожніх вікон"):
+        aggregate(records, ts0=TS0, dt=DT)
+    # у межах дозволеного розриву все працює як раніше
+    edges, windows = aggregate(
+        [(1000.0, A, B, 1), (1000.0 + DT * 5, A, B, 1)], ts0=TS0, dt=DT, max_gap_windows=10
+    )
+    assert windows["window_id"].tolist() == [0, 1, 2, 3, 4, 5]
+
+
+def test_non_positive_window_length_is_rejected():
+    with pytest.raises(ValueError, match="додатною"):
+        aggregate([(1000.0, A, B, 1)], ts0=TS0, dt=0.0)
 
 
 def test_self_loop_packets_make_no_edge_but_count_in_the_window():
@@ -922,6 +961,14 @@ WINDOW_DTYPES = {
 
 WINDOW_COLUMNS = tuple(WINDOW_DTYPES)
 
+MAX_GAP_WINDOWS = 10_000
+"""Скільки порожніх вікон поспіль допускається.
+
+Один пакет із хибним часом (а в реальних захопленнях вони бувають) інакше створює
+десятки мільйонів порожніх вікон і згортає решту файлу в одне вікно як «запізнілу»:
+збій видно лише за лічильником late_packets. Межа перетворює це на явну помилку.
+"""
+
 
 def shannon_entropy(counts: Iterable[int]) -> float:
     """Ентропія Шеннона (у бітах) розподілу, заданого лічильниками."""
@@ -934,6 +981,7 @@ def shannon_entropy(counts: Iterable[int]) -> float:
 
 
 def _edges_frame(window_id: int, start_ts: float, edges: dict) -> pd.DataFrame:
+    """Словник ребер вікна → таблиця за контрактом даних."""
     keys = list(edges.keys())
     return pd.DataFrame(
         {
@@ -958,6 +1006,7 @@ def _summary(
     late: int,
     self_loops: int,
 ) -> dict:
+    """Підсумок одного вікна за його лічильниками."""
     # n_nodes і n_edges рахуються з ребер, щоб описувати той самий граф, що й ознаки:
     # адреса, яка лише надсилала пакети сама собі, вершиною графа не стає
     nodes = {ip for pair in edges for ip in pair}
@@ -976,13 +1025,20 @@ def _summary(
 
 
 def iter_window_aggregates(
-    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+    records: Iterable[tuple[float, int, int, int]],
+    ts0: float,
+    dt: float,
+    max_gap_windows: int = MAX_GAP_WINDOWS,
 ) -> Iterator[tuple[pd.DataFrame, dict]]:
     """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми.
 
     ts0 має бути не пізніше за час першого запису, інакше перші вікна дістануть
     від'ємні номери. Скрипт етапу 1 бере ts0 саме з першого пакета файлу.
+    Розрив більший за max_gap_windows порожніх вікон вважається хибним часом у файлі
+    і підіймає ValueError, а не мовчки породжує мільйони вікон.
     """
+    if dt <= 0:
+        raise ValueError(f"довжина вікна має бути додатною, отримано dt={dt!r}")
     cur: int | None = None
     edges: dict[tuple[int, int], list[int]] = {}
     src_counts: dict[int, int] = {}
@@ -993,9 +1049,16 @@ def iter_window_aggregates(
     self_loops = 0
 
     for ts, src, dst, length in records:
+        length = int(length)  # numpy-скаляр тут призвів би до переповнення лічильника байтів
         wid = int((ts - ts0) // dt)
         if cur is None:
             cur = wid
+        elif wid - cur > max_gap_windows:
+            raise ValueError(
+                f"пакет із часом {ts!r} потрапляє у вікно {wid}, а поточне — {cur}: "
+                f"це {wid - cur} порожніх вікон поспіль при межі {max_gap_windows}. "
+                "Найімовірніше, у файлі є пакет із хибним часом"
+            )
         elif wid > cur:
             yield (
                 _edges_frame(cur, ts0 + cur * dt, edges),
@@ -1036,12 +1099,15 @@ def iter_window_aggregates(
 
 
 def aggregate(
-    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+    records: Iterable[tuple[float, int, int, int]],
+    ts0: float,
+    dt: float,
+    max_gap_windows: int = MAX_GAP_WINDOWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Зручна обгортка для тестів і малих файлів: усі вікна в двох таблицях."""
     edge_frames: list[pd.DataFrame] = []
     summaries: list[dict] = []
-    for edges_df, summary in iter_window_aggregates(records, ts0, dt):
+    for edges_df, summary in iter_window_aggregates(records, ts0, dt, max_gap_windows):
         if len(edges_df):
             edge_frames.append(edges_df)
         summaries.append(summary)
@@ -1060,7 +1126,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `10 passed`.
+Очікується: `15 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -1513,6 +1579,48 @@ def test_unknown_scenario_is_rejected():
     with pytest.raises(ValueError):
         config_for("S9", n_bots=10, victim=VICTIM)
     assert set(SCENARIO_DEFAULTS) == {"S1", "S2", "S3", "S4"}
+
+
+def test_s3_demands_a_single_source():
+    with pytest.raises(ValueError, match="одного джерела"):
+        config_for("S3", n_bots=50, victim=VICTIM)
+    assert config_for("S3", n_bots=1, victim=VICTIM).n_bots == 1
+
+
+def test_packet_cap_of_a_scenario_actually_binds():
+    # за медіани 10000 без обмеження вийшло б 5 пакетів на бота, але S4 дозволяє 2
+    cfg = config_for("S4", n_bots=1000, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=10_000.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] != 100)]
+    assert len(injected) == 1000
+    assert injected["packets"].unique().tolist() == [2]
+
+
+def test_bots_never_collide_with_background_addresses():
+    planned = bot_ips(20, seed=0, exclude=set())
+    collider = int(planned[0])
+    extra = pd.DataFrame(
+        {
+            "window_id": np.array([0], dtype=np.int32),
+            "win_start_ts": np.array([1000.0]),
+            "ip_a": np.array([min(collider, VICTIM)], dtype=np.uint32),
+            "ip_b": np.array([max(collider, VICTIM)], dtype=np.uint32),
+            "packets": np.array([1], dtype=np.int32),
+            "bytes": np.array([60], dtype=np.int64),
+        }
+    )
+    edges = pd.concat([background(), extra], ignore_index=True)
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    out = inject(edges, cfg, start_window=0, median_packets=100.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] != 100) & (out["packets"] != 1)]
+    bots = set(injected["ip_a"]) | set(injected["ip_b"])
+    assert collider not in bots - {VICTIM}
+
+
+def test_choose_start_windows_uses_the_last_usable_window():
+    windows = pd.DataFrame({"window_id": np.arange(100, dtype=np.int32)})
+    picked = choose_start_windows(windows, n_positions=98, duration=3, seed=0)
+    assert max(picked) == 97 and len(picked) == 98
 ```
 
 - [ ] **Крок 2: Запустити тест, переконатися, що падає**
@@ -1573,6 +1681,8 @@ def config_for(scenario: str, n_bots: int, victim: int, **overrides) -> Injectio
     """Конфігурація сценарію з типовими параметрами, які можна перекрити."""
     if scenario not in SCENARIO_DEFAULTS:
         raise ValueError(f"невідомий сценарій: {scenario!r}, очікується один з {sorted(SCENARIO_DEFAULTS)}")
+    if scenario == "S3" and n_bots != 1:
+        raise ValueError(f"S3 — це сценарій одного джерела, отримано n_bots={n_bots}")
     base = InjectionConfig(scenario=scenario, n_bots=n_bots, victim=victim, **SCENARIO_DEFAULTS[scenario])
     return replace(base, **overrides) if overrides else base
 
@@ -1656,7 +1766,7 @@ def inject(
 .venv/bin/pytest tests/test_injection.py -q
 ```
 
-Очікується: `9 passed`.
+Очікується: `13 passed`.
 
 - [ ] **Крок 5: Коміт**
 
