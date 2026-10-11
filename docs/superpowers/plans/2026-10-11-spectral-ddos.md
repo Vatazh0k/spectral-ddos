@@ -1134,7 +1134,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `16 passed`.
+Очікується: `15 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -1166,7 +1166,9 @@ import inspect
 import socket
 
 import dpkt
+import pytest
 
+from specad import io_pcap
 from specad.io_pcap import iter_packets
 from specad.ipaddr import ip_to_int
 
@@ -1230,6 +1232,27 @@ def test_is_a_generator_not_a_list(tmp_path):
     gen = iter_packets(p)
     assert inspect.isgenerator(gen)
     assert next(gen)[1] == ip_to_int("10.0.0.1")
+
+
+def test_corruption_far_from_the_end_is_not_hidden(tmp_path, monkeypatch):
+    # рішення приймається за позицією у файлі: NeedData далеко від кінця — це
+    # пошкодження, і проковтнути його означало б тихо втратити решту пакетів.
+    # Читач підміняється, бо зібрати справді пошкоджений pcapng у тесті надто крихко.
+    p = tmp_path / "big.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    with open(p, "ab") as fh:
+        fh.write(b"\x00" * (io_pcap.MAX_RECORD_BYTES + 1024))
+
+    class FailingReader:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise dpkt.NeedData("перерваний блок")
+
+    monkeypatch.setattr(io_pcap, "_reader", lambda fh: FailingReader())
+    with pytest.raises(dpkt.NeedData):
+        list(iter_packets(p))
 
 
 def test_truncated_tail_is_treated_as_end_of_file(tmp_path, capsys):
@@ -1329,6 +1352,22 @@ def test_invalid_arguments_are_rejected_by_argparse(tmp_path):
         assert proc.returncode == 2, bad
         assert bad[0] in proc.stderr, bad
     assert not out.exists()
+
+
+def test_cli_warns_when_many_packets_are_out_of_time_order(tmp_path):
+    # частка запізнілих пакетів — єдиний симптом зсуву часу, замалого для межі розриву
+    pcap = tmp_path / "skewed.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1015.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1002.0, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--dt", "10", "--out-dir", str(out))
+    assert proc.returncode == 0, proc.stderr
+    assert "не в порядку часу" in proc.stderr
 
 
 def test_failed_run_leaves_neither_partial_nor_temporary_files(tmp_path):
@@ -1576,7 +1615,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
 ```
 
-Очікується: `9 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
+Очікується: `10 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
 
 - [ ] **Крок 6: Коміт**
 
