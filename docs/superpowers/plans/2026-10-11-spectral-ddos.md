@@ -4184,6 +4184,368 @@ git commit -m "Додано журнал прогону на реальних д
 
 ---
 
+---
+
+## Задачі після фінальної рецензії
+
+Фінальна рецензія всієї гілки знайшла два критичні дефекти й низку важливих. Задачі 14–18 їх
+закривають; порядок відповідає тому, що блокує реальний прогін експериментів.
+
+---
+
+### Задача 14: інжекція має бути видимою для базових методів
+
+**Файли:**
+- Змінити: `src/specad/graph.py` (додати `node_packet_entropy`)
+- Змінити: `src/specad/features.py` (ознака `entropy_nodes`)
+- Змінити: `src/specad/injection.py` (`inject` бере таблицю вікон і оновлює її)
+- Змінити: `src/specad/detectors.py` (`ENTROPY_COLUMNS`)
+- Змінити: `src/specad/pipeline.py` (`inject_many` повертає й таблицю вікон)
+- Змінити: `src/specad/experiments.py` (`sensitivity_table` використовує оновлені вікна)
+- Змінити: `scripts/compute_features.py` (три значення замість двох)
+- Тест: `tests/test_graph.py`, `tests/test_injection.py`, `tests/test_pipeline.py`, `tests/test_experiments.py`
+
+**Чому.** `compute_feature_table` брав `packets`, `bytes`, `entropy_src`, `entropy_dst` із підсумків
+вікон, а інжекція змінювала лише ребра. Тому B1 (обсяг) і B2 (ентропія) структурно не бачили жодної
+синтетичної атаки: при шестикратному флуді їхній recall дорівнював нулю для будь-якого N. Порівняння
+«спектр проти обсягу» в E1 було б фіктивним, хоча специфікація прямо описує S1 як випадок, де обсяг
+теж працює.
+
+Рішення з двох частин:
+
+1. **Обсяг.** `inject` тепер бере таблицю вікон і повертає її оновлену копію: доданими пакетами й
+   байтами, а також `n_nodes` і `n_edges`. Заодно це виправляє окремий дефект: час початку вікна
+   брався з таблиці ребер, тому інжекція у вікно без фонових ребер підіймала виняток, а реальний
+   день такі вікна точно має (і це найцікавіший науково випадок — чиста зірка без фону).
+2. **Ентропія.** Ентропії за адресами джерела й отримувача з етапу 1 відтворити з симетризованих
+   ребер неможливо (специфікація, розділ 4.2), тож інжекція їх змінити не може. Тому базовий метод
+   B2 переходить на `entropy_nodes` — ентропію розподілу пакетів по вузлах графа вікна, яка рахується
+   з ребер і тому реагує на інжекцію однаково в E1 і E2. Це безнапрямкова версія ознаки з роботи
+   Lakhina та ін., і в тексті роботи цю заміну треба назвати прямо. Старі `entropy_src` і
+   `entropy_dst` лишаються як описовий контекст, але для інжектованих вікон стають NaN: вдавати, що
+   ми знаємо їх після інжекції, гірше, ніж визнати, що не знаємо.
+
+**Інтерфейси:**
+- Споживає: контракти таблиць ребер і вікон; `InjectionConfig`.
+- Віддає: `graph.node_packet_entropy(edges) -> float`; ознаку `entropy_nodes` у `window_features`;
+  `inject(edges, windows, cfg, start_window, median_packets) -> tuple[pd.DataFrame, pd.DataFrame]`;
+  `pipeline.inject_many(...) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]`;
+  `detectors.ENTROPY_COLUMNS == ("entropy_nodes",)`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_graph.py`:
+
+```python
+def test_node_packet_entropy_grows_with_the_number_of_sources():
+    from specad.graph import node_packet_entropy
+
+    assert node_packet_entropy(edges([])) == 0.0
+    # два вузли по 10 пакетів на спільному ребрі: розподіл рівномірний, ентропія 1 біт
+    assert np.isclose(node_packet_entropy(edges([("10.0.0.1", "10.0.0.2", 10)])), 1.0)
+    # зірка з трьох листків: центр має 3/6 пакетів, кожен листок 1/6
+    star = [("10.0.0.1", "10.0.0.2", 1), ("10.0.0.1", "10.0.0.3", 1), ("10.0.0.1", "10.0.0.4", 1)]
+    expected = -(0.5 * np.log2(0.5) + 3 * (1 / 6) * np.log2(1 / 6))
+    assert np.isclose(node_packet_entropy(edges(star)), expected)
+    # більше джерел — вища ентропія
+    wide = [(f"10.0.{i // 256}.{i % 256}", "192.168.10.50", 1) for i in range(50)]
+    assert node_packet_entropy(edges(wide)) > node_packet_entropy(edges(star))
+
+
+def test_node_packet_entropy_ignores_self_loops():
+    from specad.graph import node_packet_entropy
+
+    rows = [("10.0.0.1", "10.0.0.1", 99), ("10.0.0.2", "10.0.0.3", 10)]
+    assert np.isclose(node_packet_entropy(edges(rows)), 1.0)
+```
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_injection_updates_the_window_summary():
+    # без цього базові методи за обсягом не бачили б синтетичної атаки взагалі
+    edges_df = background()
+    windows = windows_for(background())
+    cfg = config_for("S1", n_bots=40, victim=VICTIM)
+    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=3, median_packets=100.0)
+    before = windows.loc[windows["window_id"] == 3].iloc[0]
+    after = out_windows.loc[out_windows["window_id"] == 3].iloc[0]
+    added_packets = out_edges[(out_edges["window_id"] == 3) & (out_edges["packets"] != 100)]["packets"].sum()
+    assert after["packets"] == before["packets"] + added_packets
+    assert after["bytes"] > before["bytes"]
+    assert after["n_nodes"] == before["n_nodes"] + cfg.n_bots
+    assert after["n_edges"] == before["n_edges"] + cfg.n_bots
+    # ентропії за адресами після інжекції невідомі, і ми цього не приховуємо
+    assert np.isnan(after["entropy_src"]) and np.isnan(after["entropy_dst"])
+    # неторкнуті вікна лишаються як були
+    untouched = out_windows.loc[out_windows["window_id"] == 4].iloc[0]
+    assert untouched["packets"] == before["packets"]
+    assert not np.isnan(untouched["entropy_src"])
+
+
+def test_injection_into_a_window_without_edges_works():
+    # реальний день має простої, а вікно без фону — це найчистіша зірка
+    edges_df = background()
+    windows = windows_for(background())
+    edges_df = edges_df[edges_df["window_id"] != 5]
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=5, median_packets=100.0)
+    injected = out_edges[out_edges["window_id"] == 5]
+    assert len(injected) == 20
+    assert injected["win_start_ts"].unique().tolist() == [windows.loc[5, "win_start_ts"]]
+    assert out_windows.loc[5, "n_edges"] == 20
+```
+
+і допоміжну функцію на початок того ж файлу, поряд із `background`:
+
+```python
+def windows_for(edges: pd.DataFrame) -> pd.DataFrame:
+    """Підсумки вікон, що відповідають фоновим ребрам із background()."""
+    ids = np.sort(edges["window_id"].unique())
+    n = len(ids)
+    return pd.DataFrame(
+        {
+            "window_id": ids.astype(np.int32),
+            "win_start_ts": 1000.0 + 30.0 * ids,
+            "packets": np.full(n, 100, dtype=np.int64),
+            "bytes": np.full(n, 60000, dtype=np.int64),
+            "n_nodes": np.full(n, 2, dtype=np.int32),
+            "n_edges": np.full(n, 1, dtype=np.int32),
+            "entropy_src": np.full(n, 1.0),
+            "entropy_dst": np.full(n, 1.0),
+            "late_packets": np.zeros(n, dtype=np.int32),
+            "self_loop_packets": np.zeros(n, dtype=np.int32),
+        }
+    )
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_volume_and_entropy_baselines_see_the_attack():
+    # S1 за визначенням — випадок, де працює й обсяг. Якщо B1 не бачить флуду, то
+    # доданий обсяг не доходить до таблиці ознак, і все порівняння E1 фіктивне
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S1",),
+        n_bots_grid=(200,),
+        victim=VICTIM,
+        n_positions=5,
+        weight="log",
+    )
+    recall = table.set_index("detector")["recall"]
+    assert recall["D1"] > 0.8
+    assert recall["B1"] > 0.8  # обсяг
+    assert recall["B2"] > 0.8  # ентропія по вузлах
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_graph.py tests/test_injection.py tests/test_experiments.py -q
+```
+
+Очікується: `ImportError` для `node_packet_entropy`, `TypeError` у `inject` (зайвий аргумент) і
+`KeyError: 'B1'` або recall 0.0 у новому тесті експериментів.
+
+- [ ] **Крок 3: Додати `node_packet_entropy` у `src/specad/graph.py`**
+
+```python
+def node_packet_entropy(edges: pd.DataFrame) -> float:
+    """Ентропія Шеннона (у бітах) розподілу пакетів по вузлах графа вікна.
+
+    Напрямок у моделі графа згорнутий, тому це безнапрямкова версія ознаки з роботи
+    Lakhina та ін.: не ентропія адрес джерела чи отримувача, а ентропія того, як трафік
+    вікна розподілений між хостами. Принципово, що вона рахується з ребер: отже,
+    синтетична інжекція її змінює, і базовий метод за ентропією справді конкурує зі
+    спектральним (ентропії з підсумків вікна інжекція змінити не може).
+    """
+    if len(edges) == 0:
+        return 0.0
+    pairs = edges[edges["ip_a"] != edges["ip_b"]]
+    if len(pairs) == 0:
+        return 0.0
+    ips = np.concatenate([pairs["ip_a"].to_numpy(), pairs["ip_b"].to_numpy()])
+    packets = np.tile(pairs["packets"].to_numpy().astype(np.float64), 2)
+    order = np.argsort(ips, kind="stable")
+    ips, packets = ips[order], packets[order]
+    starts = np.r_[0, np.flatnonzero(np.diff(ips)) + 1]
+    per_node = np.add.reduceat(packets, starts)
+    total = per_node.sum()
+    if total <= 0:
+        return 0.0
+    p = per_node[per_node > 0] / total
+    return float(-(p * np.log2(p)).sum()) + 0.0
+```
+
+- [ ] **Крок 4: Додати ознаку в `src/specad/features.py`**
+
+У `window_features` після обчислення `top3` додати виклик і поле (решта функції не змінюється):
+
+```python
+    from .graph import node_packet_entropy  # поряд з іншими імпортами модуля
+```
+
+а в словник, що повертається, — рядок після `"n_edges"`:
+
+```python
+        "entropy_nodes": node_packet_entropy(edges),
+```
+
+Імпорт додається до наявного рядка імпортів:
+
+```python
+from .graph import build_adjacency, node_packet_entropy
+```
+
+- [ ] **Крок 5: Переписати `inject` у `src/specad/injection.py`**
+
+```python
+def inject(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    start_window: int,
+    median_packets: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Копії ребер і підсумків вікон із доданою атакою у вікнах [start_window, +duration).
+
+    Підсумки вікон оновлюються разом із ребрами: інакше базові методи за обсягом трафіку
+    не побачили б синтетичної атаки взагалі й порівняння зі спектральним методом було б
+    фіктивним. Час початку вікна беремо з таблиці вікон, а не з ребер: вікно без фонових
+    ребер — звичайна річ у реальному дні.
+
+    Ентропії за адресами джерела й отримувача для зачеплених вікон стають NaN: їх не
+    відтворити з симетризованих ребер, і підсовувати замість них фонові значення означало
+    б тихо брехати. Базовий метод за ентропією працює з entropy_nodes, яка рахується з
+    ребер (див. graph.node_packet_entropy).
+    """
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    bots = bot_ips(cfg.n_bots, cfg.seed, exclude)
+    per_bot = _packets_per_bot(cfg, median_packets)
+    victim = np.uint32(cfg.victim)
+    added_bytes = per_bot * cfg.bytes_per_packet
+
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    out_windows = windows.copy()
+    index_by_window = {int(w): i for i, w in enumerate(out_windows["window_id"].tolist())}
+
+    frames = [edges]
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
+        a = np.minimum(bots, victim)
+        b = np.maximum(bots, victim)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "window_id": np.full(cfg.n_bots, wid, dtype=np.int32),
+                    "win_start_ts": np.full(cfg.n_bots, ts_by_window[wid], dtype=np.float64),
+                    "ip_a": a.astype(np.uint32),
+                    "ip_b": b.astype(np.uint32),
+                    "packets": np.full(cfg.n_bots, per_bot, dtype=np.int32),
+                    "bytes": np.full(cfg.n_bots, added_bytes, dtype=np.int64),
+                }
+            )
+        )
+        row = index_by_window[wid]
+        out_windows.loc[row, "packets"] += cfg.n_bots * per_bot
+        out_windows.loc[row, "bytes"] += cfg.n_bots * added_bytes
+        out_windows.loc[row, "n_nodes"] += cfg.n_bots
+        out_windows.loc[row, "n_edges"] += cfg.n_bots
+        out_windows.loc[row, "entropy_src"] = np.nan
+        out_windows.loc[row, "entropy_dst"] = np.nan
+
+    out_edges = pd.concat(frames, ignore_index=True)
+    out_edges = out_edges.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
+    return out_edges, out_windows
+```
+
+- [ ] **Крок 6: Оновити `ENTROPY_COLUMNS` у `src/specad/detectors.py`**
+
+```python
+ENTROPY_COLUMNS = ("entropy_nodes",)
+"""Базовий метод B2: ентропія розподілу пакетів по вузлах.
+
+Ентропії за адресами джерела й отримувача тут не годяться: їх неможливо відтворити з
+агрегатів ребер, тому синтетична інжекція їх не змінює, і метод був би сліпий до неї.
+"""
+```
+
+- [ ] **Крок 7: Оновити `inject_many` у `src/specad/pipeline.py`**
+
+```python
+def inject_many(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Інжекція в кілька початкових вікон.
+
+    Повертає (ребра, підсумки вікон, мітки). Підсумки повертаються разом із ребрами, бо
+    базові методи за обсягом трафіку читають саме їх.
+
+    Кожна позиція отримує свій seed (cfg.seed + номер позиції), тому ботнети в різних
+    атаках різні, але все лишається відтворюваним.
+    """
+    median_packets = median_window_packets(windows)
+    out_edges, out_windows = edges, windows
+    labels = np.zeros(len(windows), dtype=np.int8)
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    for i, start in enumerate(positions):
+        out_edges, out_windows = inject(
+            out_edges, out_windows, replace(cfg, seed=cfg.seed + i), int(start), median_packets
+        )
+        for offset in range(cfg.duration):
+            row = id_to_row.get(int(start) + offset)
+            if row is not None:
+                labels[row] = 1
+    return out_edges, out_windows, labels
+```
+
+Крім того, у `compute_feature_table` рядок контексту `"entropy_src"`/`"entropy_dst"` лишається як є,
+а поле `entropy_nodes` приходить із `**feats`, тож окремих змін там не потрібно.
+
+- [ ] **Крок 8: Оновити виклики в `src/specad/experiments.py`**
+
+У `sensitivity_table` рядки інжекції й обчислення ознак:
+
+```python
+            injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions)
+            features = compute_feature_table(
+                injected_edges, injected_windows, weight=weight, labels=labels
+            )
+```
+
+- [ ] **Крок 9: Оновити `scripts/compute_features.py`**
+
+```python
+        edges, windows, labels = inject_many(edges, windows, cfg, positions)
+```
+
+- [ ] **Крок 10: Запустити тести**
+
+```bash
+.venv/bin/pytest -q -W error
+```
+
+Очікується: уся збірка проходить без попереджень. Якщо `test_volume_and_entropy_baselines_see_the_attack`
+дає recall нижче порога — не послаблювати тест, а перевірити, чи доданий обсяг справді доходить до
+таблиці ознак (`compute_feature_table(...)["packets"]` у зачеплених вікнах має бути більшим).
+
+- [ ] **Крок 11: Коміт**
+
+```bash
+git add src/specad/graph.py src/specad/features.py src/specad/injection.py src/specad/detectors.py src/specad/pipeline.py src/specad/experiments.py scripts/compute_features.py tests/
+git commit -m "Інжекція тепер видима для базових методів" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
