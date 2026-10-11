@@ -45,6 +45,8 @@ def config_for(scenario: str, n_bots: int, victim: int, **overrides) -> Injectio
     """Конфігурація сценарію з типовими параметрами, які можна перекрити."""
     if scenario not in SCENARIO_DEFAULTS:
         raise ValueError(f"невідомий сценарій: {scenario!r}, очікується один з {sorted(SCENARIO_DEFAULTS)}")
+    if scenario == "S3" and n_bots != 1:
+        raise ValueError(f"S3 — це сценарій одного джерела, отримано n_bots={n_bots}")
     base = InjectionConfig(scenario=scenario, n_bots=n_bots, victim=victim, **SCENARIO_DEFAULTS[scenario])
     return replace(base, **overrides) if overrides else base
 

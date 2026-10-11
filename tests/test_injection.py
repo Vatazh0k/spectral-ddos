@@ -100,3 +100,45 @@ def test_unknown_scenario_is_rejected():
     with pytest.raises(ValueError):
         config_for("S9", n_bots=10, victim=VICTIM)
     assert set(SCENARIO_DEFAULTS) == {"S1", "S2", "S3", "S4"}
+
+
+def test_s3_demands_a_single_source():
+    with pytest.raises(ValueError, match="одного джерела"):
+        config_for("S3", n_bots=50, victim=VICTIM)
+    assert config_for("S3", n_bots=1, victim=VICTIM).n_bots == 1
+
+
+def test_packet_cap_of_a_scenario_actually_binds():
+    # за медіани 10000 без обмеження вийшло б 5 пакетів на бота, але S4 дозволяє 2
+    cfg = config_for("S4", n_bots=1000, victim=VICTIM)
+    out = inject(background(), cfg, start_window=0, median_packets=10_000.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] != 100)]
+    assert len(injected) == 1000
+    assert injected["packets"].unique().tolist() == [2]
+
+
+def test_bots_never_collide_with_background_addresses():
+    planned = bot_ips(20, seed=0, exclude=set())
+    collider = int(planned[0])
+    extra = pd.DataFrame(
+        {
+            "window_id": np.array([0], dtype=np.int32),
+            "win_start_ts": np.array([1000.0]),
+            "ip_a": np.array([min(collider, VICTIM)], dtype=np.uint32),
+            "ip_b": np.array([max(collider, VICTIM)], dtype=np.uint32),
+            "packets": np.array([1], dtype=np.int32),
+            "bytes": np.array([60], dtype=np.int64),
+        }
+    )
+    edges = pd.concat([background(), extra], ignore_index=True)
+    cfg = config_for("S1", n_bots=20, victim=VICTIM)
+    out = inject(edges, cfg, start_window=0, median_packets=100.0)
+    injected = out[(out["window_id"] == 0) & (out["packets"] != 100) & (out["packets"] != 1)]
+    bots = set(injected["ip_a"]) | set(injected["ip_b"])
+    assert collider not in bots - {VICTIM}
+
+
+def test_choose_start_windows_uses_the_last_usable_window():
+    windows = pd.DataFrame({"window_id": np.arange(100, dtype=np.int32)})
+    picked = choose_start_windows(windows, n_positions=98, duration=3, seed=0)
+    assert max(picked) == 97 and len(picked) == 98
