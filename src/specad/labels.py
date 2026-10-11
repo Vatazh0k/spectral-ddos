@@ -136,5 +136,12 @@ def estimate_tz_offset(
             }
         )
     scan = pd.DataFrame(rows)
+    if scan["ratio"].max() <= 0.0:
+        # без цієї перевірки функція повернула б −12 годин (перший кандидат) і виглядала б
+        # як правдоподібна відповідь, хоча насправді міряти нічого
+        raise ValueError(
+            f"трафіку до жертви {victim_ip} у файлі немає, зсув виміряти неможливо: "
+            "найімовірніше, IP жертви в CICIDS2017 не відповідає завантаженому датасету"
+        )
     best = float(scan.loc[scan["ratio"].idxmax(), "tz_offset_hours"])
     return best, scan

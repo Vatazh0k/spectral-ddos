@@ -41,7 +41,11 @@ def main() -> None:
     print(f"\nнайкращий зсув: {best:+.1f} год")
     print("використовуйте його як --tz-offset у scripts/compute_features.py")
 
-    rate = victim_packet_rate(edges, intervals[0].victim)
+    # reindex за таблицею вікон: victim_packet_rate пропускає вікна без жертви,
+    # і без цього на графіку вони з'єдналися б лінією замість нулів
+    rate = victim_packet_rate(edges, intervals[0].victim).reindex(
+        windows["window_id"], fill_value=0
+    )
     fig, axes = plt.subplots(2, 1, figsize=(8, 6))
     axes[0].plot(rate.index, rate.to_numpy())
     axes[0].set_title(f"пакети до жертви {intervals[0].victim} ({args.day})")

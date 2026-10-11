@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from specad.ipaddr import ip_to_int
 from specad.labels import (
@@ -157,3 +158,30 @@ def test_estimate_tz_offset_recovers_a_known_shift():
     assert np.isclose(best, true_offset)
     assert set(scan.columns) == {"tz_offset_hours", "ratio", "labelled_windows"}
     assert scan["ratio"].max() > 10.0
+
+
+def test_estimate_tz_offset_refuses_when_the_victim_is_absent():
+    # саме цей випадок перевірка й має ловити: IP жертви в константах не той, що в
+    # завантаженому датасеті. Без неї функція повертала б −12 годин, і це виглядало б
+    # як правдоподібна відповідь
+    from specad.labels import estimate_tz_offset
+
+    intervals = (AttackInterval("test", "2017-07-05 10:00", "2017-07-05 10:05", VICTIM),)
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(4, dtype=np.int32),
+            "win_start_ts": ts_of("2017-07-05 09:50", -3.0) + DT * np.arange(4),
+            "packets": np.full(4, 10, dtype=np.int64),
+        }
+    )
+    other = ip_to_int("10.0.0.1")
+    edges = pd.DataFrame(
+        {
+            "window_id": np.zeros(1, dtype=np.int32),
+            "ip_a": np.array([other], dtype=np.uint32),
+            "ip_b": np.array([other + 1], dtype=np.uint32),
+            "packets": np.array([5], dtype=np.int32),
+        }
+    )
+    with pytest.raises(ValueError, match="жертви"):
+        estimate_tz_offset(edges, windows, intervals, dt=DT)
