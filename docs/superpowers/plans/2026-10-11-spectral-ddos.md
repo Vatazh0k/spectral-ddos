@@ -1154,6 +1154,7 @@ git commit -m "Додано потокову агрегацію пакетів �
 
 ```python
 """Читання PCAP: беремо лише IPv4, решту пропускаємо."""
+import inspect
 import socket
 
 import dpkt
@@ -1219,7 +1220,19 @@ def test_is_a_generator_not_a_list(tmp_path):
     p = tmp_path / "sample.pcap"
     write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
     gen = iter_packets(p)
+    assert inspect.isgenerator(gen)
     assert next(gen)[1] == ip_to_int("10.0.0.1")
+
+
+def test_truncated_tail_is_treated_as_end_of_file(tmp_path, capsys):
+    # одна зіпсована кінцівка не повинна валити багатогодинний прохід по денному PCAP
+    p = tmp_path / "truncated.pcap"
+    write_pcap(p, [(1.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    with open(p, "ab") as fh:
+        fh.write(b"\x00\x01\x02\x03\x04\x05\x06")
+    records = list(iter_packets(p))
+    assert len(records) == 1
+    assert "обривається" in capsys.readouterr().err
 ```
 
 `tests/test_extract_edges_cli.py`:
@@ -1231,9 +1244,16 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from specad.ipaddr import ip_to_int
 from tests.test_io_pcap import ip_packet, write_pcap
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "extract_edges.py"
+
+
+def run_cli(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
 
 
 def test_cli_writes_edges_and_windows(tmp_path):
@@ -1247,19 +1267,13 @@ def test_cli_writes_edges_and_windows(tmp_path):
         ],
     )
     out = tmp_path / "data"
-    cmd = [
-        sys.executable,
-        str(Path("scripts/extract_edges.py")),
-        "--pcap", str(pcap),
-        "--day", "monday",
-        "--dt", "30",
-        "--out-dir", str(out),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = run_cli("--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out))
     assert proc.returncode == 0, proc.stderr
 
-    edges = pd.read_parquet(out / "edges" / "monday_w30.parquet")
-    windows = pd.read_parquet(out / "windows" / "monday_w30.parquet")
+    edges_path = out / "edges" / "monday_w30.parquet"
+    windows_path = out / "windows" / "monday_w30.parquet"
+    edges = pd.read_parquet(edges_path)
+    windows = pd.read_parquet(windows_path)
 
     assert edges["window_id"].tolist() == [0, 0, 1]
     assert str(edges["ip_a"].dtype) == "uint32" and str(edges["bytes"].dtype) == "int64"
@@ -1267,6 +1281,42 @@ def test_cli_writes_edges_and_windows(tmp_path):
     assert windows["packets"].tolist() == [2, 1]
     assert windows["n_nodes"].tolist() == [3, 2]
     assert set(edges["ip_a"]) == {ip_to_int("10.0.0.1")}
+    # схеми на диску мусять дослівно відповідати контракту даних
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location("extract_edges", SCRIPT)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert pq.read_schema(edges_path).equals(module.EDGE_SCHEMA)
+    assert pq.read_schema(windows_path).equals(module.WINDOW_SCHEMA)
+    assert module.WINDOW_SCHEMA.names == list(module.WINDOW_COLUMNS)
+    assert not list(out.glob("**/*.tmp"))
+
+
+def test_fractional_window_length_gets_its_own_file_name(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0.5", "--out-dir", str(out)).returncode == 0
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0.9", "--out-dir", str(out)).returncode == 0
+    names = sorted(path.name for path in (out / "edges").iterdir())
+    assert names == ["d_w0.5.parquet", "d_w0.9.parquet"]
+
+
+def test_unreadable_pcap_leaves_no_output_directories(tmp_path):
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(tmp_path / "missing.pcap"), "--day", "d", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert not out.exists()
+
+
+def test_invalid_arguments_are_rejected_before_any_work(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0", "--out-dir", str(out)).returncode != 0
+    assert run_cli("--pcap", str(pcap), "--day", "d", "--max-packets", "-1", "--out-dir", str(out)).returncode != 0
+    assert not out.exists()
 ```
 
 - [ ] **Крок 2: Запустити тести, переконатися, що падають**
@@ -1284,6 +1334,7 @@ def test_cli_writes_edges_and_windows(tmp_path):
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
@@ -1304,17 +1355,31 @@ def _reader(fh: BinaryIO):
 def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
     """Віддає (ts, src_ip, dst_ip, length) для кожного IPv4-пакета файлу.
 
-    length — повний розмір кадру на дроті. Не-IPv4 (ARP, IPv6) і пакети, які не
-    розбираються, пропускаються.
+    length — довжина збереженого кадру; якщо захоплення робилося з обрізанням
+    (snaplen), вона менша за розмір кадру на дроті. Не-IPv4 (ARP, IPv6) і кадри,
+    які не розбираються, пропускаються. Обрізаний останній запис файлу трактується
+    як кінець файлу з попередженням: інакше одна зіпсована кінцівка валила б
+    багатогодинний прохід по денному PCAP.
     """
     with open(path, "rb") as fh:
-        for ts, buf in _reader(fh):
+        records = iter(_reader(fh))
+        while True:
+            try:
+                ts, buf = next(records)
+            except StopIteration:
+                break
+            except dpkt.NeedData:
+                print(
+                    f"попередження: {path} обривається на неповному записі, читання спинено",
+                    file=sys.stderr,
+                )
+                break
             try:
                 eth = dpkt.ethernet.Ethernet(buf)
             except (dpkt.UnpackError, IndexError):
                 continue
             ip = eth.data
-            if not isinstance(ip, dpkt.ip.IP):
+            if not isinstance(ip, dpkt.ip.IP) or ip.v != 4:
                 continue
             yield (
                 float(ts),
@@ -1339,6 +1404,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import os
 import sys
 import time
 from pathlib import Path
@@ -1350,7 +1416,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from specad.io_pcap import iter_packets  # noqa: E402
-from specad.windowing import WINDOW_COLUMNS, iter_window_aggregates  # noqa: E402
+from specad.windowing import WINDOW_COLUMNS, WINDOW_DTYPES, iter_window_aggregates  # noqa: E402
 
 EDGE_SCHEMA = pa.schema(
     [
@@ -1363,20 +1429,10 @@ EDGE_SCHEMA = pa.schema(
     ]
 )
 
-WINDOW_SCHEMA = pa.schema(
-    [
-        ("window_id", pa.int32()),
-        ("win_start_ts", pa.float64()),
-        ("packets", pa.int64()),
-        ("bytes", pa.int64()),
-        ("n_nodes", pa.int32()),
-        ("n_edges", pa.int32()),
-        ("entropy_src", pa.float64()),
-        ("entropy_dst", pa.float64()),
-        ("late_packets", pa.int32()),
-        ("self_loop_packets", pa.int32()),
-    ]
-)
+ARROW_BY_DTYPE = {"int32": pa.int32(), "int64": pa.int64(), "float64": pa.float64()}
+
+# схема походить від WINDOW_DTYPES, щоб не розходитися з контрактом двома списками
+WINDOW_SCHEMA = pa.schema([(name, ARROW_BY_DTYPE[dtype]) for name, dtype in WINDOW_DTYPES.items()])
 
 
 def main() -> None:
@@ -1392,6 +1448,10 @@ def main() -> None:
         help="обробити лише перші N пакетів (0 — усі); для швидких перевірок",
     )
     args = ap.parse_args()
+    if args.dt <= 0:
+        ap.error("--dt має бути додатним")
+    if args.max_packets < 0:
+        ap.error("--max-packets не може бути від'ємним")
 
     records = iter_packets(args.pcap)
     if args.max_packets:
@@ -1413,9 +1473,15 @@ def main() -> None:
     edges_path = out_dir / "edges" / f"{tag}.parquet"
     windows_path = out_dir / "windows" / f"{tag}.parquet"
 
+    # пишемо у тимчасові файли й перейменовуємо в кінці: інакше збій на середині
+    # лишав би половинчасту таблицю ребер під кінцевим іменем, і вона б тихо
+    # поєдналася зі старою таблицею вікон від попереднього прогону
+    edges_tmp = edges_path.with_name(edges_path.name + ".tmp")
+    windows_tmp = windows_path.with_name(windows_path.name + ".tmp")
+
     summaries: list[dict] = []
     started = time.monotonic()
-    with pq.ParquetWriter(edges_path, EDGE_SCHEMA, compression="zstd") as writer:
+    with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
         for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
             if len(edges_df):
                 writer.write_table(pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False))
@@ -1428,12 +1494,14 @@ def main() -> None:
                     flush=True,
                 )
 
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS))
+    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
     pq.write_table(
         pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
-        windows_path,
+        windows_tmp,
         compression="zstd",
     )
+    os.replace(edges_tmp, edges_path)
+    os.replace(windows_tmp, windows_path)
     total_late = int(windows["late_packets"].sum())
     print(
         f"готово: {len(windows)} вікон, {int(windows['packets'].sum())} пакетів, "
@@ -1451,7 +1519,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
 ```
 
-Очікується: `3 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
+Очікується: `8 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
 
 - [ ] **Крок 6: Коміт**
 
