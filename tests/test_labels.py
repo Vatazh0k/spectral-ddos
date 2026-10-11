@@ -67,6 +67,50 @@ def test_known_dataset_days_are_declared():
     assert victims_of(CICIDS2017["friday"]) == (ip_to_int(VICTIM),)
 
 
+def test_overlap_is_pinned_on_a_misaligned_grid_with_several_intervals():
+    # реальні дані саме такі: кілька інтервалів, хвилинна точність і довільний початок сітки
+    intervals = (
+        AttackInterval("short", "2017-07-05 10:00:05", "2017-07-05 10:00:15", VICTIM),
+        AttackInterval("second", "2017-07-05 10:01:40", "2017-07-05 10:02:20", VICTIM),
+    )
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(6, dtype=np.int32),
+            "win_start_ts": ts_of("2017-07-05 09:59:50", -3.0) + DT * np.arange(6),
+        }
+    )
+    # вікна починаються о 09:59:50, 10:00:20, 10:00:50, 10:01:20, 10:01:50, 10:02:20
+    labels = label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0)
+    assert labels.tolist() == [1, 0, 0, 1, 1, 0]
+
+
+def test_offset_sign_follows_the_iso_convention():
+    # жорстка константа, а не дзеркало реалізації: 10:00 за UTC−3 — це 13:00 UTC
+    intervals = (AttackInterval("t", "2017-07-05 10:00", "2017-07-05 10:01", VICTIM),)
+    windows = pd.DataFrame(
+        {"window_id": np.array([0], dtype=np.int32), "win_start_ts": [1499259600.0]}
+    )
+    assert label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0).tolist() == [1]
+    assert label_windows(windows, intervals, dt=DT, tz_offset_hours=3.0).tolist() == [0]
+
+
+def test_victim_packet_rate_counts_the_victim_on_either_side_of_the_edge():
+    v = ip_to_int(VICTIM)
+    lower = ip_to_int("10.0.0.9")  # тут жертва — ip_b
+    higher = ip_to_int("205.174.165.73")  # а тут ip_a
+    edges = pd.DataFrame(
+        {
+            "window_id": np.array([0, 0, 1], dtype=np.int32),
+            "ip_a": np.array([min(v, lower), min(v, higher), 1], dtype=np.uint32),
+            "ip_b": np.array([max(v, lower), max(v, higher), 2], dtype=np.uint32),
+            "packets": np.array([10, 4, 99], dtype=np.int32),
+        }
+    )
+    rate = victim_packet_rate(edges, VICTIM)
+    assert rate.loc[0] == 14  # обидва боки ребра пораховані
+    assert 1 not in rate.index  # вікно без жертви відсутнє, а не нульове
+
+
 def test_victim_packet_rate_sums_packets_touching_the_victim():
     v = ip_to_int(VICTIM)
     other = ip_to_int("10.0.0.9")
