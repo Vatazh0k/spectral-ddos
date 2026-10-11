@@ -16,14 +16,21 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
     """Ознаки одного вікна за його агрегатами ребер.
 
     weight задає схему ваг для lambda1_w; структурні ознаки завжди рахуються на A_bin.
-    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁.
+    victim_top1 / victim_top3 — IP з найбільшими за модулем компонентами v₁. У top3
+    не більше трьох адрес, а для вікна з менш ніж трьома вершинами — менше; порожній
+    список означає, що локалізувати нічого (victim_top1 тоді 0, але 0 — це законний
+    uint32, тому ознакою «нічого» є саме порожній top3).
+    n_nodes і n_edges беруться з матриці, тобто описують той самий граф, на якому
+    обчислені ознаки.
     """
     A_bin, nodes = build_adjacency(edges, weight="bin")
     A_w, _ = build_adjacency(edges, weight=weight)
     lam1_bin, v1 = spectral.principal_eigenpair(A_bin)
     vals = spectral.top_eigenvalues(A_bin, k=2)
     if v1.size:
-        order = np.argsort(-np.abs(v1))[:3]
+        # стабільний порядок: компоненти v₁ у зірці відрізняються на ~1e-17, тому
+        # нестабільне сортування давало б різний top3 на різних збірках BLAS
+        order = np.lexsort((nodes, -np.round(np.abs(v1), 12)))[:3]
         top3 = [int(nodes[i]) for i in order]
     else:
         top3 = []
@@ -34,7 +41,7 @@ def window_features(edges: pd.DataFrame, weight: str = "log") -> dict:
         "ipr_v1": spectral.ipr(v1),
         "lambda2_lsym": spectral.lambda2_normalized_laplacian(A_bin),
         "n_nodes": int(A_bin.shape[0]),
-        "n_edges": int(len(edges)),
+        "n_edges": int(A_bin.nnz // 2),
         "victim_top1": top3[0] if top3 else 0,
         "victim_top3": top3,
     }

@@ -54,3 +54,24 @@ def test_self_loops_are_dropped():
 def test_empty_window_gives_empty_matrix():
     A, nodes = build_adjacency(edges([]))
     assert A.shape == (0, 0) and nodes.size == 0
+
+
+def test_empty_window_still_validates_the_weight_scheme():
+    # інакше хибна схема проходила б непомітно на порожніх вікнах
+    with pytest.raises(ValueError):
+        build_adjacency(edges([]), weight="sqrt")
+
+
+def test_duplicate_rows_do_not_inflate_the_binary_weight():
+    A, _ = build_adjacency(edges([("10.0.0.1", "10.0.0.2", 3), ("10.0.0.1", "10.0.0.2", 5)]))
+    assert A.toarray()[0, 1] == 1.0
+
+
+def test_weights_land_on_the_right_pairs():
+    rows = [("10.0.0.9", "10.0.0.1", 7), ("10.0.0.3", "10.0.0.9", 11), ("10.0.0.1", "10.0.0.3", 13)]
+    A, nodes = build_adjacency(edges(rows), weight="raw")
+    index = {int(ip): i for i, ip in enumerate(nodes)}
+    dense = A.toarray()
+    for a, b, packets in rows:
+        i, j = index[ip_to_int(a)], index[ip_to_int(b)]
+        assert dense[i, j] == packets and dense[j, i] == packets

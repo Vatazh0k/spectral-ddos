@@ -53,3 +53,33 @@ def test_empty_window_gives_zero_features():
     f = window_features(star_edges(0))
     assert f["n_nodes"] == 0 and f["lambda1_bin"] == 0.0 and f["victim_top1"] == 0
     assert f["victim_top3"] == []
+
+
+def test_window_with_only_self_loops_has_no_graph_and_no_victim():
+    # пакет з адреси на саму себе не описує взаємодії; інакше ipr_v1 дорівнював би 1.0
+    # на графі без жодного ребра, тобто давав би максимальний сигнал аномалії з нічого
+    loops = pd.DataFrame(
+        {
+            "ip_a": np.array([ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2")], dtype=np.uint32),
+            "ip_b": np.array([ip_to_int("10.0.0.1"), ip_to_int("10.0.0.2")], dtype=np.uint32),
+            "packets": np.array([5, 7], dtype=np.int32),
+        }
+    )
+    f = window_features(loops)
+    assert f["n_nodes"] == 0 and f["n_edges"] == 0
+    assert f["ipr_v1"] == 0.0 and f["victim_top3"] == []
+
+
+def test_n_edges_counts_graph_edges_not_rows():
+    f = window_features(star_edges(4))
+    assert f["n_edges"] == 4
+    with_duplicate = pd.concat([star_edges(4), star_edges(4).head(1)], ignore_index=True)
+    assert window_features(with_duplicate)["n_edges"] == 4
+
+
+def test_victim_top3_order_is_stable():
+    first = window_features(star_edges(50))["victim_top3"]
+    second = window_features(star_edges(50))["victim_top3"]
+    assert first == second
+    assert first[0] == ip_to_int(VICTIM)
+    assert first[1] < first[2]  # серед рівних за |v₁| ботів порядок за адресою
