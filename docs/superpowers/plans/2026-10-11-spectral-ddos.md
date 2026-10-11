@@ -37,7 +37,7 @@
 
 `data/windows/<day>_w<dt>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, `packets` int64, `bytes` int64, `n_nodes` int32, `n_edges` int32, `entropy_src` float64, `entropy_dst` float64, `late_packets` int32, `self_loop_packets` int32. `n_nodes` і `n_edges` рахуються з ребер (без петель), тобто описують той самий граф, що бачать ознаки.
 
-`results/features/<run_id>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, ознаки `lambda1_bin`, `lambda1_w`, `gap_bin`, `ipr_v1`, `lambda2_lsym` (float64), контекст `n_nodes` int32, `n_edges` int32, `packets` int64, `bytes` int64, `entropy_src`/`entropy_dst` float64, локалізація `victim_top1` uint32 і `victim_top3` list<int64> (pyarrow виводить саме int64 для списку зі звичайних int, і звужувати його немає потреби), розмітка `label` int8, метадані прогону `scenario` str, `n_bots` int32, `volume_ratio` float64, `weight` str. Звужені типи задає `FEATURE_DTYPES` у `pipeline.py`.
+`results/features/<run_id>.parquet` — один рядок на вікно: `window_id` int32, `win_start_ts` float64, ознаки `lambda1_bin`, `lambda1_w`, `gap_bin`, `ipr_v1`, `lambda2_lsym` (float64), контекст `n_nodes` int32, `n_edges` int32, `packets` int64, `bytes` int64, `entropy_src`/`entropy_dst` float64, ентропія розподілу пакетів по вузлах `entropy_nodes` float64 (її рахують з ребер, тому вона єдина з ентропій реагує на інжекцію; `entropy_src` і `entropy_dst` для інжектованих вікон дорівнюють NaN), локалізація `victim_top1` uint32 і `victim_top3` list<int64> (pyarrow виводить саме int64 для списку зі звичайних int, і звужувати його немає потреби), розмітка `label` int8, метадані прогону `scenario` str, `n_bots` int32, `volume_ratio` float64, `weight` str. Звужені типи задає `FEATURE_DTYPES` у `pipeline.py`.
 
 ## Структура файлів
 
@@ -4273,7 +4273,7 @@ def test_injection_updates_the_window_summary():
     added_packets = out_edges[(out_edges["window_id"] == 3) & (out_edges["packets"] != 100)]["packets"].sum()
     assert after["packets"] == before["packets"] + added_packets
     assert after["bytes"] > before["bytes"]
-    assert after["n_nodes"] == before["n_nodes"] + cfg.n_bots
+    assert after["n_nodes"] == before["n_nodes"] + cfg.n_bots  # жертва вже була вершиною
     assert after["n_edges"] == before["n_edges"] + cfg.n_bots
     # ентропії за адресами після інжекції невідомі, і ми цього не приховуємо
     assert np.isnan(after["entropy_src"]) and np.isnan(after["entropy_dst"])
@@ -4288,12 +4288,15 @@ def test_injection_into_a_window_without_edges_works():
     edges_df = background()
     windows = windows_for(background())
     edges_df = edges_df[edges_df["window_id"] != 5]
+    # підсумок порожнього вікна теж порожній, інакше фікстура суперечила б сама собі
+    windows.loc[windows["window_id"] == 5, ["packets", "bytes", "n_nodes", "n_edges"]] = 0
     cfg = config_for("S1", n_bots=20, victim=VICTIM)
     out_edges, out_windows = inject(edges_df, windows, cfg, start_window=5, median_packets=100.0)
     injected = out_edges[out_edges["window_id"] == 5]
     assert len(injected) == 20
     assert injected["win_start_ts"].unique().tolist() == [windows.loc[5, "win_start_ts"]]
     assert out_windows.loc[5, "n_edges"] == 20
+    assert out_windows.loc[5, "n_nodes"] == 21  # 20 ботів і жертва
 ```
 
 і допоміжну функцію на початок того ж файлу, поряд із `background`:
@@ -4451,16 +4454,24 @@ def inject(
                 }
             )
         )
-        row = index_by_window[wid]
-        out_windows.loc[row, "packets"] += cfg.n_bots * per_bot
-        out_windows.loc[row, "bytes"] += cfg.n_bots * added_bytes
-        out_windows.loc[row, "n_nodes"] += cfg.n_bots
-        out_windows.loc[row, "n_edges"] += cfg.n_bots
-        out_windows.loc[row, "entropy_src"] = np.nan
-        out_windows.loc[row, "entropy_dst"] = np.nan
+        label = out_windows.index[index_by_window[wid]]  # не позиція, а мітка індексу
+        out_windows.loc[label, "packets"] += cfg.n_bots * per_bot
+        out_windows.loc[label, "bytes"] += cfg.n_bots * added_bytes
+        out_windows.loc[label, "entropy_src"] = np.nan
+        out_windows.loc[label, "entropy_dst"] = np.nan
 
     out_edges = pd.concat(frames, ignore_index=True)
     out_edges = out_edges.sort_values(["window_id", "ip_a", "ip_b"], ignore_index=True)
+
+    # n_nodes і n_edges перераховуємо з ребер, а не збільшуємо на n_bots: жертва могла й не
+    # бути вершиною цього вікна (у вікні без фону її там не було), і тоді приріст інший
+    for offset in range(cfg.duration):
+        wid = start_window + offset
+        part = out_edges[out_edges["window_id"] == wid]
+        label = out_windows.index[index_by_window[wid]]
+        out_windows.loc[label, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
+        out_windows.loc[label, "n_edges"] = len(part)
+
     return out_edges, out_windows
 ```
 
