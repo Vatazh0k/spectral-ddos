@@ -21,12 +21,17 @@ MAX_RECORD_BYTES = 262_144
 
 
 def _reader(fh: BinaryIO):
-    """PCAP чи PCAPNG — визначаємо за магічними байтами."""
+    """PCAP чи PCAPNG — визначаємо за магічними байтами; канал має бути Ethernet."""
     magic = fh.read(4)
     fh.seek(0)
-    if magic == PCAPNG_MAGIC:
-        return dpkt.pcapng.Reader(fh)
-    return dpkt.pcap.Reader(fh)
+    reader = dpkt.pcapng.Reader(fh) if magic == PCAPNG_MAGIC else dpkt.pcap.Reader(fh)
+    link_type = reader.datalink()
+    if link_type != dpkt.pcap.DLT_EN10MB:
+        raise ValueError(
+            f"захоплення записане не з Ethernet (datalink={link_type}): розбір кадрів дав би "
+            "тихо неповні дані, тож читання припинено"
+        )
+    return reader
 
 
 def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:

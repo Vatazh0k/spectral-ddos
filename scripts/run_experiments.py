@@ -95,24 +95,27 @@ def plot_bars(table: pd.DataFrame, path: Path, *, column: str, title: str) -> No
 
 
 def plot_e3(table: pd.DataFrame, path: Path) -> None:
-    """Абляції: recall залежно від кількості джерел, окрема лінія на кожну абляцію.
+    """Абляції: криві recall(N), стовпець на сценарій, лінія на абляцію.
 
-    Усереднювати recall по всіх сценаріях і всіх N в одну смужку немає сенсу: це змішує
-    умови, у яких метод свідомо поводиться по-різному. Для абляцій ваг показуємо основний
-    детектор D1, а для leave-one-out — усі його урізані варіанти.
+    Сценарії не усереднюються: S1 (об'ємний флуд), S2 (прихований) і S4 (підроблені
+    адреси) при тому самому N — це різні експерименти, а S3 взагалі має одне джерело.
+    Для абляцій ваг показуємо основний детектор D1, для leave-one-out — його варіанти.
     """
     shown = table[(table["detector"] == "D1") | (table["ablation"] == "leave-one-out")]
-    fig, ax = plt.subplots(figsize=(7, 4.5))
-    for (ablation, detector), part in shown.groupby(["ablation", "detector"]):
-        curve = part.groupby("n_bots", as_index=False)["recall"].mean()
-        label = detector if ablation == "leave-one-out" else ablation
-        ax.plot(curve["n_bots"], curve["recall"], marker="o", label=label)
-    ax.set_xscale("log")
-    ax.set_xlabel("кількість джерел N")
-    ax.set_ylabel("recall (середній по сценаріях)")
-    ax.set_ylim(-0.05, 1.05)
-    ax.set_title("E3: абляції")
-    ax.legend(fontsize=8)
+    scenarios = sorted(shown["scenario"].unique())
+    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4.5), squeeze=False)
+    for ax, scenario in zip(axes[0], scenarios):
+        part = shown[shown["scenario"] == scenario]
+        for (ablation, detector), group in part.groupby(["ablation", "detector"]):
+            curve = group.groupby("n_bots", as_index=False)["recall"].mean()
+            label = detector if ablation == "leave-one-out" else ablation
+            ax.plot(curve["n_bots"], curve["recall"], marker="o", label=label)
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"E3, сценарій {scenario}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -162,8 +165,10 @@ def main() -> None:
     figures_dir = Path(args.figures_dir)
     metrics_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = metrics_dir / f"{args.experiment}.csv"
-    pdf_path = figures_dir / f"{args.experiment}.pdf"
+    # довжина вікна — частина імені: інакше прогони для 10, 30 і 60 с затирали б один файл
+    suffix = f"_w{args.dt_label}" if args.dt_label else ""
+    csv_path = metrics_dir / f"{args.experiment}{suffix}.csv"
+    pdf_path = figures_dir / f"{args.experiment}{suffix}.pdf"
 
     if args.experiment in {"E1", "E3", "E4"}:
         if not args.edges or not args.windows:

@@ -165,3 +165,39 @@ def test_patched_feature_table_matches_a_full_recompute():
     full_edges, full_windows, labels = inject_many(edges, windows, cfg, positions=[5, 9])
     full = compute_feature_table(full_edges, full_windows, labels=labels)
     pd.testing.assert_frame_equal(patched[full.columns], full)
+
+
+def test_cli_records_every_parameter_that_shapes_the_numbers(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    out_path = tmp_path / "features.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path), "--out", str(out_path),
+        "--inject", "S1", "--n-bots", "50", "--victim", "192.168.10.50",
+        "--positions", "2", "--duration", "2", "--seed", "7", "--dt", "30",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_parquet(out_path)
+    row = table.iloc[0]
+    assert row["seed"] == 7 and row["duration"] == 2 and row["positions"] == 2
+    assert row["dt"] == 30.0 and row["bytes_per_packet"] == 500
+    assert np.isnan(row["tz_offset"])  # інжекція, реального зсуву тут немає
+
+
+def test_real_labelling_requires_a_measured_offset(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--out", str(tmp_path / "f.parquet"), "--day", "friday",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    # зсув вимірюють, а не вгадують, тож без нього розмітка реального дня не робиться
+    assert proc.returncode == 2 and "--tz-offset" in proc.stderr

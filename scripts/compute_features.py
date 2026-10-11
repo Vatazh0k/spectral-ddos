@@ -43,7 +43,12 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--day", default="", help="monday / wednesday / friday; для реальної розмітки")
-    ap.add_argument("--tz-offset", type=float, default=-3.0, help="зсув локального часу датасету")
+    ap.add_argument(
+        "--tz-offset",
+        type=float,
+        default=None,
+        help="зсув локального часу датасету; вимірюється scripts/check_timezone.py",
+    )
     ap.add_argument("--dt", type=float, default=30.0)
     ap.add_argument("--inject", default="", choices=["", "S1", "S2", "S3", "S4"])
     ap.add_argument("--n-bots", type=int, default=0)
@@ -53,12 +58,28 @@ def main() -> None:
     ap.add_argument("--victim", default="192.168.10.50")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+    if args.day in CICIDS2017 and args.tz_offset is None:
+        ap.error(
+            "--tz-offset обов'язковий разом із --day: зсув вимірюють "
+            "(scripts/check_timezone.py), а не вгадують"
+        )
 
     edges = pd.read_parquet(args.edges)
     windows = pd.read_parquet(args.windows)
     labels = None
     excluded = None
-    meta = {"scenario": "", "n_bots": 0, "volume_ratio": 0.0}
+    # усе, що визначає числа в таблиці, лягає в таблицю: артефакт має казати, як його отримано
+    meta = {
+        "scenario": "",
+        "n_bots": 0,
+        "volume_ratio": 0.0,
+        "duration": 0,
+        "positions": 0,
+        "seed": args.seed,
+        "bytes_per_packet": 0,
+        "dt": args.dt,
+        "tz_offset": float("nan"),
+    }
 
     if args.inject:
         overrides = {"duration": args.duration, "seed": args.seed}
@@ -67,13 +88,22 @@ def main() -> None:
         cfg = config_for(args.inject, n_bots=args.n_bots, victim=ip_to_int(args.victim), **overrides)
         positions = choose_start_windows(windows, args.positions, cfg.duration, args.seed)
         edges, windows, labels = inject_many(edges, windows, cfg, positions)
-        meta = {"scenario": cfg.scenario, "n_bots": cfg.n_bots, "volume_ratio": cfg.volume_ratio}
+        meta.update(
+            {
+                "scenario": cfg.scenario,
+                "n_bots": cfg.n_bots,
+                "volume_ratio": cfg.volume_ratio,
+                "duration": cfg.duration,
+                "positions": len(positions),
+                "bytes_per_packet": cfg.bytes_per_packet,
+            }
+        )
     elif args.day in CICIDS2017:
         labels = label_windows(windows, CICIDS2017[args.day], args.dt, args.tz_offset)
         excluded = label_windows(
             windows, EXCLUDED_CICIDS2017[args.day], args.dt, args.tz_offset
         )
-        meta = {"scenario": f"real:{args.day}", "n_bots": 0, "volume_ratio": 0.0}
+        meta.update({"scenario": f"real:{args.day}", "tz_offset": args.tz_offset})
 
     table = compute_feature_table(edges, windows, weight=args.weight, labels=labels, meta=meta)
     table["excluded"] = excluded if excluded is not None else np.int8(0)

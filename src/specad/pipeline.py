@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .features import window_features
-from .injection import InjectionConfig, inject
+from .injection import InjectionConfig, _attack_frame, bot_ips, packets_per_bot, position_seed
 
 FEATURE_DTYPES = {
     "window_id": "int32",
@@ -22,6 +22,10 @@ FEATURE_DTYPES = {
     "victim_top1": "uint32",
     "label": "int8",
     "n_bots": "int32",
+    "seed": "int32",
+    "duration": "int32",
+    "positions": "int32",
+    "bytes_per_packet": "int32",
 }
 """Колонки, які pandas інакше вивів би як int64; решта — float64, рядки або списки."""
 
@@ -40,24 +44,50 @@ def inject_many(
 ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Інжекція в кілька початкових вікон.
 
-    Повертає (ребра, підсумки вікон, мітки). Підсумки повертаються разом із ребрами, бо
-    базові методи за обсягом трафіку читають саме їх.
+    Повертає (ребра, підсумки вікон, мітки). Ребра атак збираються в список і доклеюються
+    одним concat: окремий concat і сортування денної таблиці на кожну позицію були вузьким
+    місцем перебору (заміри в задачі 16).
 
-    Кожна позиція отримує свій seed (cfg.seed + номер позиції), тому ботнети в різних
-    атаках різні, але все лишається відтворюваним.
+    Seed кожної позиції походить від (cfg.seed, номер позиції), тож ботнети різні й між
+    позиціями, і між повторами, але все лишається відтворюваним.
     """
     median_packets = median_window_packets(windows)
-    out_edges, out_windows = edges, windows
     labels = np.zeros(len(windows), dtype=np.int8)
     id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    out_windows = windows.copy()
+
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    frames = [edges]
     for i, start in enumerate(positions):
-        out_edges, out_windows = inject(
-            out_edges, out_windows, replace(cfg, seed=cfg.seed + i), int(start), median_packets
-        )
-        for offset in range(cfg.duration):
-            row = id_to_row.get(int(start) + offset)
-            if row is not None:
-                labels[row] = 1
+        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+        bots = bot_ips(cfg_i.n_bots, cfg_i.seed, exclude)
+        exclude |= set(int(ip) for ip in bots)
+        per_bot = packets_per_bot(cfg_i, median_packets)
+        for offset in range(cfg_i.duration):
+            wid = int(start) + offset
+            if wid not in ts_by_window:
+                raise ValueError(f"вікна {wid} немає в таблиці вікон")
+            frames.append(_attack_frame(cfg_i, wid, ts_by_window[wid], per_bot, bots))
+            row = out_windows.index[id_to_row[wid]]  # не позиція, а мітка індексу
+            out_windows.loc[row, "packets"] += cfg_i.n_bots * per_bot
+            out_windows.loc[row, "bytes"] += cfg_i.n_bots * per_bot * cfg_i.bytes_per_packet
+            out_windows.loc[row, "entropy_src"] = np.nan
+            out_windows.loc[row, "entropy_dst"] = np.nan
+            labels[id_to_row[wid]] = 1
+
+    out_edges = pd.concat(frames, ignore_index=True).sort_values(
+        ["window_id", "ip_a", "ip_b"], ignore_index=True
+    )
+    # n_nodes і n_edges перераховуємо з ребер, а не збільшуємо на n_bots: жертва могла й не
+    # бути вершиною цього вікна, і тоді приріст інший
+    touched = sorted({int(w) for w in np.flatnonzero(labels)})
+    for row_index in touched:
+        wid = int(windows["window_id"].iloc[row_index])
+        part = out_edges[out_edges["window_id"] == wid]
+        row = out_windows.index[row_index]
+        out_windows.loc[row, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
+        out_windows.loc[row, "n_edges"] = len(part)
     return out_edges, out_windows, labels
 
 

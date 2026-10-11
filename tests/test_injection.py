@@ -199,3 +199,21 @@ def test_injection_into_a_window_without_edges_works():
     assert injected["win_start_ts"].unique().tolist() == [windows.loc[5, "win_start_ts"]]
     assert out_windows.loc[5, "n_edges"] == 20
     assert out_windows.loc[5, "n_nodes"] == 21  # 20 ботів і жертва
+
+
+def test_positions_of_different_seeds_use_different_botnets():
+    # seed позиції мусить залежати від обох чисел: інакше seed 0 з позицією 1 і seed 1 з
+    # позицією 0 давали б той самий ботнет, і повтори в E1 були б корельовані
+    from specad.pipeline import inject_many
+
+    edges = background()
+    windows = windows_for(background())
+    first, _, _ = inject_many(edges, windows, config_for("S1", n_bots=10, victim=VICTIM, seed=0), [1, 2])
+    second, _, _ = inject_many(edges, windows, config_for("S1", n_bots=10, victim=VICTIM, seed=1), [1, 2])
+
+    def bots_in(frame, wid):
+        part = frame[(frame["window_id"] == wid) & (frame["packets"] != 100)]
+        return set(part["ip_a"]) | set(part["ip_b"])
+
+    assert bots_in(first, 2) != bots_in(second, 1)
+    assert bots_in(first, 1) != bots_in(first, 2)

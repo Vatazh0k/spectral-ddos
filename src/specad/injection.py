@@ -81,12 +81,39 @@ def choose_start_windows(
     return sorted(int(x) for x in picked)
 
 
-def _packets_per_bot(cfg: InjectionConfig, median_packets: float) -> int:
+def packets_per_bot(cfg: InjectionConfig, median_packets: float) -> int:
+    """Скільки пакетів дає один бот за вікно: частка медіани фону з урахуванням обмеження."""
     total = max(cfg.n_bots, int(round(cfg.volume_ratio * median_packets)))
     per_bot = max(1, total // cfg.n_bots)
     if cfg.max_packets_per_bot:
         per_bot = min(per_bot, cfg.max_packets_per_bot)
     return per_bot
+
+
+def position_seed(seed: int, position_index: int) -> int:
+    """Seed ботнету для позиції: залежить від обох чисел.
+
+    Проста сума seed + індекс робила б повтори корельованими: seed 0 з позицією 1 і seed 1
+    з позицією 0 дали б той самий ботнет.
+    """
+    return int(np.random.SeedSequence([int(seed), int(position_index)]).generate_state(1)[0])
+
+
+def _attack_frame(
+    cfg: InjectionConfig, wid: int, win_start_ts: float, per_bot: int, bots: np.ndarray
+) -> pd.DataFrame:
+    """Ребра однієї атаки в одному вікні."""
+    victim = np.uint32(cfg.victim)
+    return pd.DataFrame(
+        {
+            "window_id": np.full(len(bots), wid, dtype=np.int32),
+            "win_start_ts": np.full(len(bots), win_start_ts, dtype=np.float64),
+            "ip_a": np.minimum(bots, victim).astype(np.uint32),
+            "ip_b": np.maximum(bots, victim).astype(np.uint32),
+            "packets": np.full(len(bots), per_bot, dtype=np.int32),
+            "bytes": np.full(len(bots), per_bot * cfg.bytes_per_packet, dtype=np.int64),
+        }
+    )
 
 
 def inject(
@@ -110,8 +137,7 @@ def inject(
     """
     exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
     bots = bot_ips(cfg.n_bots, cfg.seed, exclude)
-    per_bot = _packets_per_bot(cfg, median_packets)
-    victim = np.uint32(cfg.victim)
+    per_bot = packets_per_bot(cfg, median_packets)
     added_bytes = per_bot * cfg.bytes_per_packet
 
     ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
@@ -123,20 +149,7 @@ def inject(
         wid = start_window + offset
         if wid not in ts_by_window:
             raise ValueError(f"вікна {wid} немає в таблиці вікон")
-        a = np.minimum(bots, victim)
-        b = np.maximum(bots, victim)
-        frames.append(
-            pd.DataFrame(
-                {
-                    "window_id": np.full(cfg.n_bots, wid, dtype=np.int32),
-                    "win_start_ts": np.full(cfg.n_bots, ts_by_window[wid], dtype=np.float64),
-                    "ip_a": a.astype(np.uint32),
-                    "ip_b": b.astype(np.uint32),
-                    "packets": np.full(cfg.n_bots, per_bot, dtype=np.int32),
-                    "bytes": np.full(cfg.n_bots, added_bytes, dtype=np.int64),
-                }
-            )
-        )
+        frames.append(_attack_frame(cfg, wid, ts_by_window[wid], per_bot, bots))
         label = out_windows.index[index_by_window[wid]]  # не позиція, а мітка індексу
         out_windows.loc[label, "packets"] += cfg.n_bots * per_bot
         out_windows.loc[label, "bytes"] += cfg.n_bots * added_bytes

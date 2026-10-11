@@ -75,7 +75,10 @@ def main() -> None:
     (out_dir / "edges").mkdir(parents=True, exist_ok=True)
     (out_dir / "windows").mkdir(parents=True, exist_ok=True)
     # :g, а не int(): інакше --dt 0.5 і --dt 0.9 дали б однакову назву файлу
-    tag = f"{args.day}_w{args.dt:g}"
+    # вибірка не має затирати денні агрегати: далі всі числа були б хибні, і в артефактах
+    # про це не було б жодного слова
+    sample = f"_sample{args.max_packets}" if args.max_packets else ""
+    tag = f"{args.day}_w{args.dt:g}{sample}"
     edges_path = out_dir / "edges" / f"{tag}.parquet"
     windows_path = out_dir / "windows" / f"{tag}.parquet"
 

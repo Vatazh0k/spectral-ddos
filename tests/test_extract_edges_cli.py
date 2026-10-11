@@ -114,3 +114,21 @@ def test_failed_run_leaves_neither_partial_nor_temporary_files(tmp_path):
     assert proc.returncode != 0
     assert not list(out.glob("**/*.parquet"))
     assert not list(out.glob("**/*.tmp"))
+
+
+def test_sample_run_does_not_overwrite_a_full_day(tmp_path):
+    pcap = tmp_path / "monday.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1001.0, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    assert run_cli("--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out)).returncode == 0
+    assert run_cli(
+        "--pcap", str(pcap), "--day", "monday", "--dt", "30", "--out-dir", str(out), "--max-packets", "1"
+    ).returncode == 0
+    names = sorted(path.name for path in (out / "edges").iterdir())
+    assert names == ["monday_w30.parquet", "monday_w30_sample1.parquet"]

@@ -17,6 +17,19 @@ def prepare(tmp_path):
     return edges_path, windows_path
 
 
+def run_e4(tmp_path, edges_path, windows_path, dt_label: str) -> subprocess.CompletedProcess:
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E4",
+        "--edges", str(edges_path),
+        "--windows", str(windows_path),
+        "--dt-label", dt_label,
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def test_e1_writes_metrics_and_figure(tmp_path):
     edges_path, windows_path = prepare(tmp_path)
     cmd = [
@@ -35,14 +48,14 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    table = pd.read_csv(tmp_path / "metrics" / "E1.csv")
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
     assert {"seed", "volume_ratio", "fpr_heldout", "k_from_threshold"} <= set(table.columns)
     assert sorted(table["seed"].unique()) == [0, 1]
     # два сценарії × дві сітки N × чотири детектори × два seed-и з команди вище
     assert len(table) == 2 * 2 * 4 * 2
     assert table["dt_label"].unique().tolist() == [30]
-    assert (tmp_path / "figures" / "E1.pdf").exists()
+    assert (tmp_path / "figures" / "E1_w30.pdf").exists()
 
 
 def test_e2_writes_metrics_for_every_detector(tmp_path):
@@ -97,10 +110,10 @@ def test_e3_covers_weight_ablations_and_leave_one_out(tmp_path):
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    table = pd.read_csv(tmp_path / "metrics" / "E3.csv")
+    table = pd.read_csv(tmp_path / "metrics" / "E3_w30.csv")
     assert set(table["ablation"]) == {"weight=bin", "weight=log", "weight=raw", "leave-one-out"}
     assert table["dt_label"].unique().tolist() == [30]
-    assert (tmp_path / "figures" / "E3.pdf").exists()
+    assert (tmp_path / "figures" / "E3_w30.pdf").exists()
 
 
 def test_e4_writes_cost_table_and_figure(tmp_path):
@@ -118,3 +131,41 @@ def test_e4_writes_cost_table_and_figure(tmp_path):
     table = pd.read_csv(tmp_path / "metrics" / "E4.csv")
     assert len(table) == 40 and table["seconds"].min() > 0
     assert (tmp_path / "figures" / "E4.pdf").exists()
+
+
+def test_window_length_label_goes_into_the_file_name(tmp_path):
+    # інакше прогони для 10, 30 і 60 с затирали б один файл
+    edges_path, windows_path = prepare(tmp_path)
+    for dt_label in ("10", "60"):
+        proc = run_e4(tmp_path, edges_path, windows_path, dt_label)
+        assert proc.returncode == 0, proc.stderr
+    names = sorted(path.name for path in (tmp_path / "metrics").iterdir())
+    assert names == ["E4_w10.csv", "E4_w60.csv"]
+
+
+def test_e3_figure_has_a_panel_per_scenario(tmp_path, monkeypatch):
+    # S1, S2 і S4 при тому самому N — різні експерименти, тож їх не усереднюють в одну лінію
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_experiments.py"
+    spec = spec_from_file_location("run_experiments", script)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    figures = []
+    real_subplots = module.plt.subplots
+
+    def recording_subplots(*args, **kwargs):
+        fig, axes = real_subplots(*args, **kwargs)
+        figures.append(fig)
+        return fig, axes
+
+    monkeypatch.setattr(module.plt, "subplots", recording_subplots)
+    rows = [
+        {"scenario": scenario, "n_bots": n, "detector": "D1", "ablation": "weight=log", "recall": r}
+        for scenario, r in (("S1", 1.0), ("S2", 0.0))
+        for n in (10, 100)
+    ]
+    module.plot_e3(pd.DataFrame(rows), tmp_path / "e3.pdf")
+    assert len(figures[0].axes) == 2
+    assert [ax.get_title() for ax in figures[0].axes] == ["E3, сценарій S1", "E3, сценарій S2"]

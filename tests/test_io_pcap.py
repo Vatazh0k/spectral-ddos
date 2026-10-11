@@ -101,3 +101,13 @@ def test_truncated_tail_is_treated_as_end_of_file(tmp_path, capsys):
     records = list(iter_packets(p))
     assert len(records) == 1
     assert "обривається" in capsys.readouterr().err
+
+
+def test_non_ethernet_capture_is_rejected(tmp_path):
+    # розбір кадрів не-Ethernet захоплення дав би тихо неповні дані
+    p = tmp_path / "raw.pcap"
+    with open(p, "wb") as fh:
+        writer = dpkt.pcap.Writer(fh, linktype=dpkt.pcap.DLT_RAW)
+        writer.writepkt(b"\x45\x00\x00\x14" + b"\x00" * 16, ts=1.0)
+    with pytest.raises(ValueError, match="Ethernet"):
+        list(iter_packets(p))
