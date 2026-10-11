@@ -1,5 +1,6 @@
 """Агрегація пакетів у ребра вікон і підсумки вікон."""
 import numpy as np
+import pytest
 
 from specad.ipaddr import ip_to_int
 from specad.windowing import aggregate, iter_window_aggregates, shannon_entropy
@@ -71,6 +72,44 @@ def test_late_packet_is_counted_in_current_window_and_tallied():
     assert windows.iloc[0]["late_packets"] == 1
     assert windows.iloc[0]["packets"] == 2
     assert sorted(edges["ip_b"].tolist()) == sorted([B, C])
+    # ребро запізнілого пакета має лежати саме в поточному вікні
+    assert edges["window_id"].tolist() == [1, 1]
+    assert windows.iloc[0]["n_edges"] == 2
+
+
+def test_n_nodes_counts_only_vertices_of_the_graph():
+    # адреса, яка лише надсилала пакети сама собі, вершиною графа не стає
+    edges, windows = aggregate(
+        [(1000.0, A, B, 10), (1001.0, C, C, 10)], ts0=TS0, dt=DT
+    )
+    assert len(edges) == 1
+    w = windows.iloc[0]
+    assert w["n_nodes"] == 2 and w["n_edges"] == 1
+    assert w["self_loop_packets"] == 1
+
+
+def test_entropies_include_self_loop_packets():
+    # петля ребра не дає, але в розподілах адрес джерела й отримувача присутня
+    _, windows = aggregate([(1000.0, A, A, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
+    w = windows.iloc[0]
+    assert np.isclose(w["entropy_src"], 0.0)  # джерело завжди A
+    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі A і B по разу
+
+
+def test_absurd_time_gap_is_rejected_instead_of_making_millions_of_windows():
+    records = [(1000.0, A, B, 1), (1000.0 + DT * 20_000, A, B, 1)]
+    with pytest.raises(ValueError, match="порожніх вікон"):
+        aggregate(records, ts0=TS0, dt=DT)
+    # у межах дозволеного розриву все працює як раніше
+    edges, windows = aggregate(
+        [(1000.0, A, B, 1), (1000.0 + DT * 5, A, B, 1)], ts0=TS0, dt=DT, max_gap_windows=10
+    )
+    assert windows["window_id"].tolist() == [0, 1, 2, 3, 4, 5]
+
+
+def test_non_positive_window_length_is_rejected():
+    with pytest.raises(ValueError, match="додатною"):
+        aggregate([(1000.0, A, B, 1)], ts0=TS0, dt=0.0)
 
 
 def test_self_loop_packets_make_no_edge_but_count_in_the_window():

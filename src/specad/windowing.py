@@ -29,6 +29,14 @@ WINDOW_DTYPES = {
 
 WINDOW_COLUMNS = tuple(WINDOW_DTYPES)
 
+MAX_GAP_WINDOWS = 10_000
+"""Скільки порожніх вікон поспіль допускається.
+
+Один пакет із хибним часом (а в реальних захопленнях вони бувають) інакше створює
+десятки мільйонів порожніх вікон і згортає решту файлу в одне вікно як «запізнілу»:
+збій видно лише за лічильником late_packets. Межа перетворює це на явну помилку.
+"""
+
 
 def shannon_entropy(counts: Iterable[int]) -> float:
     """Ентропія Шеннона (у бітах) розподілу, заданого лічильниками."""
@@ -41,6 +49,7 @@ def shannon_entropy(counts: Iterable[int]) -> float:
 
 
 def _edges_frame(window_id: int, start_ts: float, edges: dict) -> pd.DataFrame:
+    """Словник ребер вікна → таблиця за контрактом даних."""
     keys = list(edges.keys())
     return pd.DataFrame(
         {
@@ -65,6 +74,7 @@ def _summary(
     late: int,
     self_loops: int,
 ) -> dict:
+    """Підсумок одного вікна за його лічильниками."""
     # n_nodes і n_edges рахуються з ребер, щоб описувати той самий граф, що й ознаки:
     # адреса, яка лише надсилала пакети сама собі, вершиною графа не стає
     nodes = {ip for pair in edges for ip in pair}
@@ -83,13 +93,20 @@ def _summary(
 
 
 def iter_window_aggregates(
-    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+    records: Iterable[tuple[float, int, int, int]],
+    ts0: float,
+    dt: float,
+    max_gap_windows: int = MAX_GAP_WINDOWS,
 ) -> Iterator[tuple[pd.DataFrame, dict]]:
     """Потоково віддає (ребра вікна, підсумок вікна) для кожного вікна, включно з порожніми.
 
     ts0 має бути не пізніше за час першого запису, інакше перші вікна дістануть
     від'ємні номери. Скрипт етапу 1 бере ts0 саме з першого пакета файлу.
+    Розрив більший за max_gap_windows порожніх вікон вважається хибним часом у файлі
+    і підіймає ValueError, а не мовчки породжує мільйони вікон.
     """
+    if dt <= 0:
+        raise ValueError(f"довжина вікна має бути додатною, отримано dt={dt!r}")
     cur: int | None = None
     edges: dict[tuple[int, int], list[int]] = {}
     src_counts: dict[int, int] = {}
@@ -100,9 +117,16 @@ def iter_window_aggregates(
     self_loops = 0
 
     for ts, src, dst, length in records:
+        length = int(length)  # numpy-скаляр тут призвів би до переповнення лічильника байтів
         wid = int((ts - ts0) // dt)
         if cur is None:
             cur = wid
+        elif wid - cur > max_gap_windows:
+            raise ValueError(
+                f"пакет із часом {ts!r} потрапляє у вікно {wid}, а поточне — {cur}: "
+                f"це {wid - cur} порожніх вікон поспіль при межі {max_gap_windows}. "
+                "Найімовірніше, у файлі є пакет із хибним часом"
+            )
         elif wid > cur:
             yield (
                 _edges_frame(cur, ts0 + cur * dt, edges),
@@ -143,12 +167,15 @@ def iter_window_aggregates(
 
 
 def aggregate(
-    records: Iterable[tuple[float, int, int, int]], ts0: float, dt: float
+    records: Iterable[tuple[float, int, int, int]],
+    ts0: float,
+    dt: float,
+    max_gap_windows: int = MAX_GAP_WINDOWS,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Зручна обгортка для тестів і малих файлів: усі вікна в двох таблицях."""
     edge_frames: list[pd.DataFrame] = []
     summaries: list[dict] = []
-    for edges_df, summary in iter_window_aggregates(records, ts0, dt):
+    for edges_df, summary in iter_window_aggregates(records, ts0, dt, max_gap_windows):
         if len(edges_df):
             edge_frames.append(edges_df)
         summaries.append(summary)
