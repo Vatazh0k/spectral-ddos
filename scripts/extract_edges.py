@@ -54,8 +54,8 @@ def main() -> None:
         help="обробити лише перші N пакетів (0 — усі); для швидких перевірок",
     )
     args = ap.parse_args()
-    if args.dt <= 0:
-        ap.error("--dt має бути додатним")
+    if not args.dt > 0:  # not (>0), а не <=0: так відсікається й nan
+        ap.error("--dt має бути додатним числом")
     if args.max_packets < 0:
         ap.error("--max-packets не може бути від'ємним")
 
@@ -87,30 +87,46 @@ def main() -> None:
 
     summaries: list[dict] = []
     started = time.monotonic()
-    with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
-        for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
-            if len(edges_df):
-                writer.write_table(pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False))
-            summaries.append(summary)
-            if len(summaries) % 200 == 0:
-                done = len(summaries)
-                print(
-                    f"{done} вікон, {time.monotonic() - started:.0f} с",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    try:
+        with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
+            for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
+                if len(edges_df):
+                    writer.write_table(
+                        pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False)
+                    )
+                summaries.append(summary)
+                if len(summaries) % 200 == 0:
+                    done = len(summaries)
+                    print(
+                        f"{done} вікон, {time.monotonic() - started:.0f} с",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
-    pq.write_table(
-        pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
-        windows_tmp,
-        compression="zstd",
-    )
+        windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
+        pq.write_table(
+            pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
+            windows_tmp,
+            compression="zstd",
+        )
+    except BaseException:
+        # по собі не лишаємо половинчастих .tmp, а кінцеві файли попереднього прогону цілі
+        for leftover in (edges_tmp, windows_tmp):
+            leftover.unlink(missing_ok=True)
+        raise
+
     os.replace(edges_tmp, edges_path)
     os.replace(windows_tmp, windows_path)
     total_late = int(windows["late_packets"].sum())
+    total_packets = int(windows["packets"].sum())
+    if total_packets and total_late > 0.01 * total_packets:
+        print(
+            f"попередження: {total_late} з {total_packets} пакетів прийшли не в порядку часу "
+            "(понад 1 %): найімовірніше, у файлі є зсув часу",
+            file=sys.stderr,
+        )
     print(
-        f"готово: {len(windows)} вікон, {int(windows['packets'].sum())} пакетів, "
+        f"готово: {len(windows)} вікон, {total_packets} пакетів, "
         f"запізнілих {total_late}; {edges_path}, {windows_path}"
     )
 

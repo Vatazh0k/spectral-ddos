@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -9,6 +10,14 @@ from typing import BinaryIO, Iterator
 import dpkt
 
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+
+MAX_RECORD_BYTES = 262_144
+"""Скільки байтів наприкінці файлу ще може займати обрізаний запис.
+
+Якщо після відмови читача лишається більше, це пошкодження всередині файлу, а не його
+кінець: проковтнути решту означало б тихо втратити дані (у pcapng саме так гублилося
+дві третини пакетів).
+"""
 
 
 def _reader(fh: BinaryIO):
@@ -30,6 +39,7 @@ def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
     багатогодинний прохід по денному PCAP.
     """
     with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
         records = iter(_reader(fh))
         while True:
             try:
@@ -37,6 +47,8 @@ def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
             except StopIteration:
                 break
             except dpkt.NeedData:
+                if size - fh.tell() > MAX_RECORD_BYTES:
+                    raise  # пошкодження всередині файлу, а не обрізана кінцівка
                 print(
                     f"попередження: {path} обривається на неповному записі, читання спинено",
                     file=sys.stderr,

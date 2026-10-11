@@ -70,10 +70,31 @@ def test_unreadable_pcap_leaves_no_output_directories(tmp_path):
     assert not out.exists()
 
 
-def test_invalid_arguments_are_rejected_before_any_work(tmp_path):
+def test_invalid_arguments_are_rejected_by_argparse(tmp_path):
     pcap = tmp_path / "monday.pcap"
     write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
     out = tmp_path / "data"
-    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0", "--out-dir", str(out)).returncode != 0
-    assert run_cli("--pcap", str(pcap), "--day", "d", "--max-packets", "-1", "--out-dir", str(out)).returncode != 0
+    for bad in (("--dt", "0"), ("--dt", "nan"), ("--max-packets", "-1")):
+        proc = run_cli("--pcap", str(pcap), "--day", "d", *bad, "--out-dir", str(out))
+        # код 2 і назва опції у stderr означають, що це саме наша перевірка,
+        # а не випадковий виняток десь глибше
+        assert proc.returncode == 2, bad
+        assert bad[0] in proc.stderr, bad
     assert not out.exists()
+
+
+def test_failed_run_leaves_neither_partial_nor_temporary_files(tmp_path):
+    # розрив у часі понад межу: прогін має впасти, не лишивши по собі нічого
+    pcap = tmp_path / "broken.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1000.0 + 30.0 * 20_000, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--dt", "30", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert not list(out.glob("**/*.parquet"))
+    assert not list(out.glob("**/*.tmp"))
