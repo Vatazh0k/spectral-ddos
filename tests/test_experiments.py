@@ -14,6 +14,7 @@ from specad.experiments import (
     sensitivity_table,
 )
 from specad.ipaddr import ip_to_int
+from specad.pipeline import compute_feature_table
 from tests.test_pipeline import background
 
 VICTIM = ip_to_int("192.168.10.50")
@@ -101,6 +102,8 @@ def test_sensitivity_table_has_a_row_per_scenario_bots_and_detector():
         victim=VICTIM,
         n_positions=3,
         weight="log",
+    # тест про форму таблиці, а не про повтори: один seed
+        seeds=(0,),
     )
     assert len(table) == 2 * 2 * len(DETECTOR_SPECS)
     assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr", "n_star"}
@@ -119,6 +122,8 @@ def test_s3_is_swept_as_a_single_source_scenario():
         victim=VICTIM,
         n_positions=3,
         weight="log",
+    # тест про форму таблиці, а не про повтори: один seed
+        seeds=(0,),
     )
     assert table["n_bots"].unique().tolist() == [1]
     assert len(table) == len(DETECTOR_SPECS)
@@ -144,6 +149,8 @@ def test_volume_and_entropy_baselines_see_the_attack():
         victim=VICTIM,
         n_positions=5,
         weight="log",
+    # тест про форму таблиці, а не про повтори: один seed
+        seeds=(0,),
     )
     recall = table.set_index("detector")["recall"]
     assert recall["D1"] > 0.8
@@ -183,3 +190,41 @@ def test_evaluate_on_drops_excluded_windows_from_the_metrics():
     without_them = evaluate_on(features, spec, det, thr)
     assert with_them["fp"] > without_them["fp"]
     assert without_them["fpr"] < with_them["fpr"]
+
+
+def test_sensitivity_table_reports_seeds_and_held_out_fpr():
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S1",),
+        n_bots_grid=(50,),
+        victim=VICTIM,
+        n_positions=3,
+        weight="log",
+        seeds=(0, 1),
+    )
+    assert sorted(table["seed"].unique()) == [0, 1]
+    assert len(table) == 2 * len(DETECTOR_SPECS)
+    assert (table["fpr_heldout"] <= 0.05).all()
+    # k для N* — це сам поріг D1, а не константа; на сталій фікстурі обидва дорівнюють
+    # нулю, тому порівнюємо з порогом, а не з «не 3.0»
+    clean = compute_feature_table(edges, windows)
+    _, threshold = calibrate(clean, DETECTOR_SPECS[0])
+    assert table["k_from_threshold"].iloc[0] == threshold
+
+
+def test_intensity_axis_is_swept():
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges,
+        windows,
+        scenarios=("S2",),
+        n_bots_grid=(50,),
+        victim=VICTIM,
+        n_positions=3,
+        seeds=(0,),
+        volume_ratios=(0.2, 2.0),
+    )
+    assert sorted(table["volume_ratio"].unique()) == [0.2, 2.0]
+    assert len(table) == 2 * len(DETECTOR_SPECS)

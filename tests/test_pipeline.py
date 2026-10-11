@@ -145,3 +145,23 @@ def test_cli_writes_feature_parquet(tmp_path):
     assert table["label"].sum() == 3
     assert table["scenario"].iloc[0] == "S1" and table["n_bots"].iloc[0] == 200
     assert table.loc[table["label"] == 1, "lambda1_bin"].min() > table.loc[table["label"] == 0, "lambda1_bin"].max()
+
+
+def test_only_windows_computes_a_subset():
+    edges, windows = background(6)
+    table = compute_feature_table(edges, windows, only_windows=[1, 4])
+    assert table["window_id"].tolist() == [1, 4]
+
+
+def test_patched_feature_table_matches_a_full_recompute():
+    # це та сама таблиця, що й при повному перерахунку, лише дешевша:
+    # інакше оптимізація тихо змінювала б числа експерименту
+    from specad.pipeline import feature_table_with_injection
+
+    edges, windows = background(20)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=30, victim=VICTIM)
+    patched = feature_table_with_injection(clean, edges, windows, cfg, positions=[5, 9])
+    full_edges, full_windows, labels = inject_many(edges, windows, cfg, positions=[5, 9])
+    full = compute_feature_table(full_edges, full_windows, labels=labels)
+    pd.testing.assert_frame_equal(patched[full.columns], full)

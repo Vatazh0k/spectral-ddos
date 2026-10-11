@@ -28,7 +28,7 @@ from .detectors import (
 from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
 from .injection import config_for
-from .pipeline import compute_feature_table, inject_many
+from .pipeline import compute_feature_table, feature_table_with_injection
 
 
 @dataclass(frozen=True)
@@ -140,44 +140,77 @@ def sensitivity_table(
     n_positions: int = 20,
     weight: str = "log",
     fpr_target: float = 0.01,
-    seed: int = 0,
+    seeds: Sequence[int] = (0, 1, 2),
+    volume_ratios: Sequence[float | None] = (None,),
     specs: Sequence[DetectorSpec] = DETECTOR_SPECS,
 ) -> pd.DataFrame:
-    """E1: recall залежно від сценарію, кількості ботів і детектора.
+    """E1: recall залежно від сценарію, кількості джерел, інтенсивності та детектора.
 
     Калібрування — на чистих ознаках того ж дня, оцінювання — на ознаках з інжекцією.
+    Кожна конфігурація проходиться для кількох seed-ів, бо при 20 інжектованих позиціях
+    біноміальна похибка recall досягає ±11 відсоткових пунктів, і крива по одному seed
+    була б читанням шуму.
+
+    fpr_heldout міряється на відкладеній частині чистого дня — тій, якої не бачили ні
+    навчання, ні вибір порога. k для N* береться з порога D1: його оцінка це max |z|,
+    тобто теоретичний і емпіричний пороги виражені в одних одиницях (константа 3.0
+    лишається тільки як запасний варіант, якщо спектрального детектора в наборі немає).
     """
     from .injection import choose_start_windows
 
     clean = compute_feature_table(edges, windows, weight=weight)
     calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
+
+    _, _, held_out = time_split(len(clean))
+    heldout_fpr: dict[str, float] = {}
+    for name, (spec, det, thr) in calibrated.items():
+        scores = det.score(clean[list(spec.columns)].to_numpy(dtype=np.float64))
+        heldout_fpr[name] = float(alarms(scores[held_out], thr).mean())
+
     victim_degree = float(
-        ((edges["ip_a"] == victim) | (edges["ip_b"] == victim)).groupby(edges["window_id"]).sum().median()
+        ((edges["ip_a"] == victim) | (edges["ip_b"] == victim))
+        .groupby(edges["window_id"])
+        .sum()
+        .median()
     )
-    n_star = detectability_threshold(clean["lambda1_bin"].to_numpy(), victim_degree)
+    spectral = [
+        spec
+        for spec in specs
+        if spec.kind == "robust_z" and tuple(spec.columns) == tuple(SPECTRAL_COLUMNS)
+    ]
+    k = float(calibrated[spectral[0].name][2]) if spectral else 3.0
+    n_star = detectability_threshold(clean["lambda1_bin"].to_numpy(), victim_degree, k=k)
 
     rows: list[dict] = []
     for scenario in scenarios:
         # S3 — сценарій одного джерела, тож сітка кількості ботів до нього не застосовується
         grid = (1,) if scenario == "S3" else tuple(int(x) for x in n_bots_grid)
         for n_bots in grid:
-            cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, seed=seed)
-            positions = choose_start_windows(windows, n_positions, cfg.duration, seed)
-            injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions)
-            features = compute_feature_table(
-                injected_edges, injected_windows, weight=weight, labels=labels
-            )
-            for name, (spec, det, thr) in calibrated.items():
-                metrics = evaluate_on(features, spec, det, thr, victim=victim)
-                rows.append(
-                    {
-                        "scenario": scenario,
-                        "n_bots": int(n_bots),
-                        "victim_degree": victim_degree,
-                        "n_star": n_star,
-                        **metrics,
-                    }
-                )
+            for ratio in volume_ratios:
+                for seed in seeds:
+                    overrides: dict = {"seed": int(seed)}
+                    if ratio is not None:
+                        overrides["volume_ratio"] = float(ratio)
+                    cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, **overrides)
+                    positions = choose_start_windows(windows, n_positions, cfg.duration, int(seed))
+                    features = feature_table_with_injection(
+                        clean, edges, windows, cfg, positions, weight=weight
+                    )
+                    for name, (spec, det, thr) in calibrated.items():
+                        metrics = evaluate_on(features, spec, det, thr, victim=victim)
+                        rows.append(
+                            {
+                                "scenario": scenario,
+                                "n_bots": int(n_bots),
+                                "volume_ratio": cfg.volume_ratio,
+                                "seed": int(seed),
+                                "victim_degree": victim_degree,
+                                "n_star": n_star,
+                                "k_from_threshold": k,
+                                "fpr_heldout": heldout_fpr[name],
+                                **metrics,
+                            }
+                        )
     return pd.DataFrame(rows)
 
 

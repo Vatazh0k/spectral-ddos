@@ -28,6 +28,7 @@ def test_e1_writes_metrics_and_figure(tmp_path):
         "--scenarios", "S1,S2",
         "--n-bots-grid", "10,100",
         "--positions", "3",
+        "--seeds", "0,1",
         "--dt-label", "30",
         "--metrics-dir", str(tmp_path / "metrics"),
         "--figures-dir", str(tmp_path / "figures"),
@@ -36,7 +37,10 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E1.csv")
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
-    assert len(table) == 2 * 2 * 4
+    assert {"seed", "volume_ratio", "fpr_heldout", "k_from_threshold"} <= set(table.columns)
+    assert sorted(table["seed"].unique()) == [0, 1]
+    # два сценарії × дві сітки N × чотири детектори × два seed-и з команди вище
+    assert len(table) == 2 * 2 * 4 * 2
     assert table["dt_label"].unique().tolist() == [30]
     assert (tmp_path / "figures" / "E1.pdf").exists()
 

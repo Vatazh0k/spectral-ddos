@@ -45,21 +45,40 @@ from specad.ipaddr import ip_to_int  # noqa: E402
 
 
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
+    """Криві recall(N): стовпець на сценарій, рядок на інтенсивність.
+
+    Середнє по seed-ах зі смугою мінімум–максимум: при 20 позиціях біноміальна похибка
+    recall досягає ±11 в. п., тож одинична крива виглядала б точнішою, ніж вона є.
+    Інтенсивності розведені по рядках, а не змішані в одну криву: це різні експерименти.
+    """
     scenarios = sorted(table["scenario"].unique())
-    fig, axes = plt.subplots(1, len(scenarios), figsize=(5 * len(scenarios), 4), squeeze=False)
-    for ax, scenario in zip(axes[0], scenarios):
-        part = table[table["scenario"] == scenario]
-        for detector in sorted(part["detector"].unique()):
-            sub = part[part["detector"] == detector].sort_values("n_bots")
-            ax.plot(sub["n_bots"], sub["recall"], marker="o", label=detector)
-        n_star = float(part["n_star"].iloc[0])
-        ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
-        ax.set_xscale("log")
-        ax.set_xlabel("кількість джерел N")
-        ax.set_ylabel("recall")
-        ax.set_title(f"сценарій {scenario}")
-        ax.set_ylim(-0.05, 1.05)
-        ax.legend(fontsize=8)
+    ratios = sorted(table["volume_ratio"].unique())
+    fig, axes = plt.subplots(
+        len(ratios),
+        len(scenarios),
+        figsize=(5 * len(scenarios), 4 * len(ratios)),
+        squeeze=False,
+    )
+    for row, ratio in enumerate(ratios):
+        for col, scenario in enumerate(scenarios):
+            ax = axes[row][col]
+            part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+            for detector in sorted(part["detector"].unique()):
+                sub = part[part["detector"] == detector]
+                stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
+                ax.plot(stats.index, stats["mean"], marker="o", label=detector)
+                if sub["seed"].nunique() > 1:
+                    ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
+            if len(part):
+                n_star = float(part["n_star"].iloc[0])
+                if n_star > 0:
+                    ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+            ax.set_xscale("log")
+            ax.set_xlabel("кількість джерел N")
+            ax.set_ylabel("recall")
+            ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+            ax.set_ylim(-0.05, 1.05)
+            ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -121,6 +140,12 @@ def main() -> None:
     ap.add_argument("--scenarios", default="S1,S2,S3,S4")
     ap.add_argument("--n-bots-grid", default="1,10,50,100,500,2000")
     ap.add_argument("--positions", type=int, default=20)
+    ap.add_argument("--seeds", default="0,1,2", help="seed-и для повторів кожної конфігурації")
+    ap.add_argument(
+        "--volume-ratios",
+        default="",
+        help="перелік інтенсивностей у частках медіани вікна; порожньо — типова для сценарію",
+    )
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--fpr-target", type=float, default=0.01)
     ap.add_argument(
@@ -152,6 +177,12 @@ def main() -> None:
             windows,
             scenarios=tuple(args.scenarios.split(",")),
             n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+            seeds=tuple(int(x) for x in args.seeds.split(",")),
+            volume_ratios=(
+                tuple(float(x) for x in args.volume_ratios.split(","))
+                if args.volume_ratios
+                else (None,)
+            ),
             victim=ip_to_int(args.victim),
             n_positions=args.positions,
             weight=args.weight,
@@ -180,6 +211,12 @@ def main() -> None:
                 windows,
                 scenarios=tuple(args.scenarios.split(",")),
                 n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+                seeds=tuple(int(x) for x in args.seeds.split(",")),
+                volume_ratios=(
+                    tuple(float(x) for x in args.volume_ratios.split(","))
+                    if args.volume_ratios
+                    else (None,)
+                ),
                 victim=victim,
                 n_positions=args.positions,
                 weight=weight,
@@ -192,6 +229,12 @@ def main() -> None:
             windows,
             scenarios=tuple(args.scenarios.split(",")),
             n_bots_grid=tuple(int(x) for x in args.n_bots_grid.split(",")),
+            seeds=tuple(int(x) for x in args.seeds.split(",")),
+            volume_ratios=(
+                tuple(float(x) for x in args.volume_ratios.split(","))
+                if args.volume_ratios
+                else (None,)
+            ),
             victim=victim,
             n_positions=args.positions,
             weight=args.weight,

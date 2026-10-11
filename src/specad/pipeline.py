@@ -67,16 +67,22 @@ def compute_feature_table(
     weight: str = "log",
     labels: np.ndarray | None = None,
     meta: dict | None = None,
+    only_windows: Sequence[int] | None = None,
 ) -> pd.DataFrame:
     """Один рядок на вікно: спектральні ознаки, контекст, розмітка, метадані прогону.
 
     n_nodes / n_edges беруться з ребер (саме їх бачить граф), а не з підсумків вікна.
+    only_windows обмежує обчислення переліком вікон: інжекція змінює лише кілька вікон
+    із тисяч, і перераховувати через це весь день немає потреби.
     """
     empty = edges.iloc[0:0]
     groups = {int(key): group for key, group in edges.groupby("window_id")}
+    wanted = None if only_windows is None else {int(w) for w in only_windows}
     rows: list[dict] = []
     for i, w in enumerate(windows.itertuples(index=False)):
         wid = int(w.window_id)
+        if wanted is not None and wid not in wanted:
+            continue
         feats = window_features(groups.get(wid, empty), weight=weight)
         row = {
             "window_id": wid,
@@ -93,5 +99,46 @@ def compute_feature_table(
             row.update(meta)
         rows.append(row)
     table = pd.DataFrame(rows)
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
+
+
+def feature_table_with_injection(
+    clean: pd.DataFrame,
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+    weight: str = "log",
+    meta: dict | None = None,
+) -> pd.DataFrame:
+    """Таблиця ознак дня з інжекцією, перераховуючи лише зачеплені вікна.
+
+    Чисті вікна беруться з готової таблиці clean, яку достатньо порахувати один раз на
+    день. Результат мусить бути тим самим, що й при повному перерахунку (це перевіряє
+    test_patched_feature_table_matches_a_full_recompute): оптимізація, яка змінює числа
+    експерименту, була б гіршою за повільний перебір.
+    """
+    injected_edges, injected_windows, labels = inject_many(edges, windows, cfg, positions)
+    affected = sorted(
+        {int(start) + offset for start in positions for offset in range(cfg.duration)}
+    )
+    patch = compute_feature_table(
+        injected_edges,
+        injected_windows,
+        weight=weight,
+        labels=labels,
+        meta=meta,
+        only_windows=affected,
+    )
+    table = clean.copy()
+    if meta:
+        for key, value in meta.items():
+            table[key] = value
+    table["label"] = labels
+    table = table.set_index("window_id")
+    patch = patch.set_index("window_id")
+    table.loc[patch.index, patch.columns] = patch
+    table = table.reset_index()
     narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
     return table.astype(narrow)
