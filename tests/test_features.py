@@ -78,8 +78,10 @@ def test_n_edges_counts_graph_edges_not_rows():
 
 
 def test_victim_top3_order_is_stable():
-    first = window_features(star_edges(50))["victim_top3"]
-    second = window_features(star_edges(50))["victim_top3"]
+    # n = 300, бо на n = 50 нестабільне сортування випадково дає той самий порядок
+    # і тест не ловив би регрес; на 300 воно дає зворотний
+    first = window_features(star_edges(300))["victim_top3"]
+    second = window_features(star_edges(300))["victim_top3"]
     assert first == second
     assert first[0] == ip_to_int(VICTIM)
-    assert first[1] < first[2]  # серед рівних за |v₁| ботів порядок за адресою
+    assert first[1:] == sorted(first[1:])  # серед рівних за |v₁| ботів порядок за адресою
