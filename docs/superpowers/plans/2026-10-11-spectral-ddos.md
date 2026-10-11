@@ -185,7 +185,8 @@ def test_complete_graph_spectrum():
 def test_path_of_four_vertices():
     lam1, v1 = spectral.principal_eigenpair(path(4))
     assert np.isclose(lam1, (1 + np.sqrt(5)) / 2, rtol=1e-6)
-    assert np.isclose(spectral.lambda2_normalized_laplacian(path(4)), 1 - 1 / np.sqrt(2), rtol=1e-6)
+    # спектр L_sym шляху P_n: 1 − cos(kπ/(n−1)), тож для P4 λ₂ = 1 − cos(π/3) = 0.5
+    assert np.isclose(spectral.lambda2_normalized_laplacian(path(4)), 0.5, rtol=1e-6)
 
 
 def test_largest_component_picks_the_star_not_the_triangle():
@@ -194,6 +195,11 @@ def test_largest_component_picks_the_star_not_the_triangle():
     assert B.shape[0] == 11
     assert idx.tolist() == list(range(11))
     assert np.isclose(spectral.lambda2_normalized_laplacian(A), 1.0, rtol=1e-6)
+
+
+def test_lambda2_sparse_branch_agrees_with_theory():
+    # 3501 вершина > LSYM_DENSE_LIMIT, тож працює гілка через eigsh на 2I − L
+    assert np.isclose(spectral.lambda2_normalized_laplacian(star(3500)), 1.0, rtol=1e-5)
 
 
 def test_degenerate_graphs_give_zeros_instead_of_raising():
@@ -330,7 +336,7 @@ def lambda2_normalized_laplacian(A: sp.csr_matrix) -> float:
 .venv/bin/pytest tests/test_spectral.py -q
 ```
 
-Очікується: `8 passed`.
+Очікується: `9 passed`.
 
 - [ ] **Крок 7: Коміт**
 

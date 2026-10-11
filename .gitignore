@@ -12,3 +12,5 @@ data/
 results/*
 !results/metrics/
 !results/figures/
+.superpowers/
+*.egg-info/
