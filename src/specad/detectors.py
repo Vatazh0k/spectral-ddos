@@ -12,10 +12,13 @@ from dataclasses import dataclass, field
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
+from .features import FEATURE_NAMES
+
 MAD_SCALE = 1.4826
 """Множник, що робить MAD незсуненою оцінкою σ для нормального розподілу."""
 
-SPECTRAL_COLUMNS = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+SPECTRAL_COLUMNS = FEATURE_NAMES
+"""Спектральні ознаки; походять від FEATURE_NAMES, щоб набір не розійшовся з features.py."""
 VOLUME_COLUMNS = ("packets", "bytes")
 ENTROPY_COLUMNS = ("entropy_src", "entropy_dst")
 

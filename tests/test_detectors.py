@@ -3,6 +3,7 @@ import numpy as np
 
 from specad.detectors import (
     ENTROPY_COLUMNS,
+    MAD_SCALE,
     SPECTRAL_COLUMNS,
     VOLUME_COLUMNS,
     IForestDetector,
@@ -67,6 +68,60 @@ def test_iforest_is_deterministic():
     a = IForestDetector(random_state=0).fit(X).score(X)
     b = IForestDetector(random_state=0).fit(X).score(X)
     assert np.allclose(a, b)
+
+
+def test_score_is_ewma_of_max_abs_z():
+    # перевіряємо саму статистику: EWMA від максимуму |z| по ознаках, а не щось схоже
+    X = np.array([[-1.0, 9.0], [0.0, 10.0], [1.0, 11.0], [0.0, 10.0], [4.0, 10.0]])
+    det = RobustZDetector(alpha=0.5).fit(X)
+    assert np.allclose(det.center_, [0.0, 10.0])
+    assert np.isclose(det.scale_[0], MAD_SCALE)  # MAD = 1, масштаб = MAD * 1.4826
+    z = np.abs(X - det.center_) / det.scale_
+    raw = z.max(axis=1)
+    expected, acc = [], raw[0]
+    for value in raw:
+        acc = 0.5 * value + 0.5 * acc
+        expected.append(acc)
+    assert np.allclose(det.score(X), expected)
+
+
+def test_ewma_starts_from_the_first_value():
+    out = ewma(np.array([5.0, 0.0, 0.0]), alpha=0.5)
+    assert np.isclose(out[0], 5.0)  # s_0 = x_0, а не нуль
+    assert np.isclose(out[1], 2.5)
+    assert np.isclose(out[2], 1.25)
+
+
+def test_downward_deviation_scores_as_well_as_upward():
+    # для базового методу за ентропією аномалія — це падіння, а не зростання
+    rng = np.random.default_rng(1)
+    X = np.column_stack([rng.normal(5.0, 0.1, 300), rng.normal(5.0, 0.1, 300)])
+    det = RobustZDetector().fit(X)
+    dropped = X.copy()
+    dropped[200, 1] = 0.5
+    assert det.score(dropped)[200] > 10.0
+
+
+def test_scale_stays_robust_when_training_data_is_contaminated():
+    # зі std замість MAD викиди в навчальних даних роздули б масштаб і сховали атаку
+    rng = np.random.default_rng(2)
+    clean = rng.normal(10.0, 1.0, 400)
+    dirty = clean.copy()
+    dirty[:20] = 1000.0
+    scale_clean = RobustZDetector().fit(np.column_stack([clean, clean])).scale_[0]
+    scale_dirty = RobustZDetector().fit(np.column_stack([dirty, dirty])).scale_[0]
+    assert abs(scale_dirty - scale_clean) < 0.2 * scale_clean
+
+
+def test_iforest_is_invariant_to_feature_scale():
+    # без стандартизації ознака з великим масштабом домінувала б над рештою
+    rng = np.random.default_rng(3)
+    base = np.column_stack([rng.normal(0.0, 1.0, 300), rng.normal(0.0, 1.0, 300)])
+    factors = np.array([1.0, 1000.0])
+    outlier = np.array([[4.0, 0.0]])
+    plain = IForestDetector().fit(base).score(outlier)[0]
+    scaled = IForestDetector().fit(base * factors).score(outlier * factors)[0]
+    assert np.isclose(plain, scaled, rtol=0.05)
 
 
 def test_time_split_is_60_20_20_and_ordered():
