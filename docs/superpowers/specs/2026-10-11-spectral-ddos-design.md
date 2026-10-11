@@ -236,8 +236,9 @@ spectral-ddos/
   `n_nodes`, `n_edges`, `entropy_src`, `entropy_dst`, `late_packets`, `self_loop_packets`.
   Пакети з однаковими адресами джерела й отримувача ребра не утворюють (вони не описують
   взаємодії) і рахуються окремо; `n_nodes` та `n_edges` беруться з ребер.
-- `results/features/<run_id>.parquet`: `window_id` + ознаки з 4.2 + `victim_top1`,
-  `victim_top3`, `label`, `scenario`, параметри інжекції.
+- `results/features/<run_id>.parquet`: `window_id` + ознаки з 4.2 + `victim_top1` (uint32),
+  `victim_top3` (list<int64>), `label` (int8), `scenario`, параметри інжекції. Звужені типи
+  задаються в одному місці — `FEATURE_DTYPES` у `pipeline.py`.
 
 Бібліотеки: dpkt, numpy, scipy, pandas, pyarrow, scikit-learn, matplotlib, pytest;
 networkx — лише для тестів і візуалізацій. Якщо dpkt виявиться надто повільним на 13 ГБ —
