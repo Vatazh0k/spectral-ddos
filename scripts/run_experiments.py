@@ -42,7 +42,6 @@ from specad.experiments import (  # noqa: E402
     sensitivity_table,
 )
 from specad.ipaddr import ip_to_int  # noqa: E402
-from specad.pipeline import compute_feature_table  # noqa: E402
 
 
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
