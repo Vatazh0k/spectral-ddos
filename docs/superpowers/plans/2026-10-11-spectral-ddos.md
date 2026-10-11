@@ -865,11 +865,19 @@ def test_n_nodes_counts_only_vertices_of_the_graph():
 
 
 def test_entropies_include_self_loop_packets():
-    # петля ребра не дає, але в розподілах адрес джерела й отримувача присутня
-    _, windows = aggregate([(1000.0, A, A, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
+    # петля ребра не дає, але в розподілах адрес присутня; джерело петлі (C) інше, ніж
+    # у звичайного пакета, інакше тест не ловив би її втрату саме в розподілі джерел
+    _, windows = aggregate([(1000.0, C, C, 50), (1001.0, A, B, 10)], ts0=TS0, dt=DT)
     w = windows.iloc[0]
-    assert np.isclose(w["entropy_src"], 0.0)  # джерело завжди A
-    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі A і B по разу
+    assert np.isclose(w["entropy_src"], 1.0)  # джерела C і A по разу
+    assert np.isclose(w["entropy_dst"], 1.0)  # отримувачі C і B по разу
+
+
+def test_packet_length_is_coerced_to_python_int():
+    # numpy-скаляр переповнив би лічильник: два np.int32(2**31 - 1) дають -2
+    big = np.int32(2**31 - 1)
+    _, windows = aggregate([(1000.0, A, B, big), (1001.0, A, B, big)], ts0=TS0, dt=DT)
+    assert windows.iloc[0]["bytes"] == 2 * (2**31 - 1)
 
 
 def test_absurd_time_gap_is_rejected_instead_of_making_millions_of_windows():
@@ -1126,7 +1134,7 @@ def aggregate(
 .venv/bin/pytest tests/test_windowing.py -q
 ```
 
-Очікується: `14 passed`.
+Очікується: `16 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -1310,13 +1318,34 @@ def test_unreadable_pcap_leaves_no_output_directories(tmp_path):
     assert not out.exists()
 
 
-def test_invalid_arguments_are_rejected_before_any_work(tmp_path):
+def test_invalid_arguments_are_rejected_by_argparse(tmp_path):
     pcap = tmp_path / "monday.pcap"
     write_pcap(pcap, [(1000.0, ip_packet("10.0.0.1", "10.0.0.2"))])
     out = tmp_path / "data"
-    assert run_cli("--pcap", str(pcap), "--day", "d", "--dt", "0", "--out-dir", str(out)).returncode != 0
-    assert run_cli("--pcap", str(pcap), "--day", "d", "--max-packets", "-1", "--out-dir", str(out)).returncode != 0
+    for bad in (("--dt", "0"), ("--dt", "nan"), ("--max-packets", "-1")):
+        proc = run_cli("--pcap", str(pcap), "--day", "d", *bad, "--out-dir", str(out))
+        # код 2 і назва опції у stderr означають, що це саме наша перевірка,
+        # а не випадковий виняток десь глибше
+        assert proc.returncode == 2, bad
+        assert bad[0] in proc.stderr, bad
     assert not out.exists()
+
+
+def test_failed_run_leaves_neither_partial_nor_temporary_files(tmp_path):
+    # розрив у часі понад межу: прогін має впасти, не лишивши по собі нічого
+    pcap = tmp_path / "broken.pcap"
+    write_pcap(
+        pcap,
+        [
+            (1000.0, ip_packet("10.0.0.1", "10.0.0.2")),
+            (1000.0 + 30.0 * 20_000, ip_packet("10.0.0.1", "10.0.0.3")),
+        ],
+    )
+    out = tmp_path / "data"
+    proc = run_cli("--pcap", str(pcap), "--day", "d", "--dt", "30", "--out-dir", str(out))
+    assert proc.returncode != 0
+    assert not list(out.glob("**/*.parquet"))
+    assert not list(out.glob("**/*.tmp"))
 ```
 
 - [ ] **Крок 2: Запустити тести, переконатися, що падають**
@@ -1334,6 +1363,7 @@ def test_invalid_arguments_are_rejected_before_any_work(tmp_path):
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import BinaryIO, Iterator
@@ -1341,6 +1371,14 @@ from typing import BinaryIO, Iterator
 import dpkt
 
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+
+MAX_RECORD_BYTES = 262_144
+"""Скільки байтів наприкінці файлу ще може займати обрізаний запис.
+
+Якщо після відмови читача лишається більше, це пошкодження всередині файлу, а не його
+кінець: проковтнути решту означало б тихо втратити дані (у pcapng саме так гублилося
+дві третини пакетів).
+"""
 
 
 def _reader(fh: BinaryIO):
@@ -1362,6 +1400,7 @@ def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
     багатогодинний прохід по денному PCAP.
     """
     with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
         records = iter(_reader(fh))
         while True:
             try:
@@ -1369,6 +1408,8 @@ def iter_packets(path: str | Path) -> Iterator[tuple[float, int, int, int]]:
             except StopIteration:
                 break
             except dpkt.NeedData:
+                if size - fh.tell() > MAX_RECORD_BYTES:
+                    raise  # пошкодження всередині файлу, а не обрізана кінцівка
                 print(
                     f"попередження: {path} обривається на неповному записі, читання спинено",
                     file=sys.stderr,
@@ -1448,8 +1489,8 @@ def main() -> None:
         help="обробити лише перші N пакетів (0 — усі); для швидких перевірок",
     )
     args = ap.parse_args()
-    if args.dt <= 0:
-        ap.error("--dt має бути додатним")
+    if not args.dt > 0:  # not (>0), а не <=0: так відсікається й nan
+        ap.error("--dt має бути додатним числом")
     if args.max_packets < 0:
         ap.error("--max-packets не може бути від'ємним")
 
@@ -1481,30 +1522,46 @@ def main() -> None:
 
     summaries: list[dict] = []
     started = time.monotonic()
-    with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
-        for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
-            if len(edges_df):
-                writer.write_table(pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False))
-            summaries.append(summary)
-            if len(summaries) % 200 == 0:
-                done = len(summaries)
-                print(
-                    f"{done} вікон, {time.monotonic() - started:.0f} с",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    try:
+        with pq.ParquetWriter(edges_tmp, EDGE_SCHEMA, compression="zstd") as writer:
+            for edges_df, summary in iter_window_aggregates(records, ts0, args.dt):
+                if len(edges_df):
+                    writer.write_table(
+                        pa.Table.from_pandas(edges_df, schema=EDGE_SCHEMA, preserve_index=False)
+                    )
+                summaries.append(summary)
+                if len(summaries) % 200 == 0:
+                    done = len(summaries)
+                    print(
+                        f"{done} вікон, {time.monotonic() - started:.0f} с",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-    windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
-    pq.write_table(
-        pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
-        windows_tmp,
-        compression="zstd",
-    )
+        windows = pd.DataFrame(summaries, columns=list(WINDOW_COLUMNS)).astype(WINDOW_DTYPES)
+        pq.write_table(
+            pa.Table.from_pandas(windows, schema=WINDOW_SCHEMA, preserve_index=False),
+            windows_tmp,
+            compression="zstd",
+        )
+    except BaseException:
+        # по собі не лишаємо половинчастих .tmp, а кінцеві файли попереднього прогону цілі
+        for leftover in (edges_tmp, windows_tmp):
+            leftover.unlink(missing_ok=True)
+        raise
+
     os.replace(edges_tmp, edges_path)
     os.replace(windows_tmp, windows_path)
     total_late = int(windows["late_packets"].sum())
+    total_packets = int(windows["packets"].sum())
+    if total_packets and total_late > 0.01 * total_packets:
+        print(
+            f"попередження: {total_late} з {total_packets} пакетів прийшли не в порядку часу "
+            "(понад 1 %): найімовірніше, у файлі є зсув часу",
+            file=sys.stderr,
+        )
     print(
-        f"готово: {len(windows)} вікон, {int(windows['packets'].sum())} пакетів, "
+        f"готово: {len(windows)} вікон, {total_packets} пакетів, "
         f"запізнілих {total_late}; {edges_path}, {windows_path}"
     )
 
@@ -1519,7 +1576,7 @@ if __name__ == "__main__":
 .venv/bin/pytest tests/test_io_pcap.py tests/test_extract_edges_cli.py -q
 ```
 
-Очікується: `7 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
+Очікується: `9 passed`. Якщо CLI-тест не знаходить `tests.test_io_pcap` — додати порожній `tests/__init__.py` і повторити.
 
 - [ ] **Крок 6: Коміт**
 
@@ -1931,6 +1988,50 @@ def test_known_dataset_days_are_declared():
     assert victims_of(CICIDS2017["friday"]) == (ip_to_int(VICTIM),)
 
 
+def test_overlap_is_pinned_on_a_misaligned_grid_with_several_intervals():
+    # реальні дані саме такі: кілька інтервалів, хвилинна точність і довільний початок сітки
+    intervals = (
+        AttackInterval("short", "2017-07-05 10:00:05", "2017-07-05 10:00:15", VICTIM),
+        AttackInterval("second", "2017-07-05 10:01:40", "2017-07-05 10:02:20", VICTIM),
+    )
+    windows = pd.DataFrame(
+        {
+            "window_id": np.arange(6, dtype=np.int32),
+            "win_start_ts": ts_of("2017-07-05 09:59:50", -3.0) + DT * np.arange(6),
+        }
+    )
+    # вікна починаються о 09:59:50, 10:00:20, 10:00:50, 10:01:20, 10:01:50, 10:02:20
+    labels = label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0)
+    assert labels.tolist() == [1, 0, 0, 1, 1, 0]
+
+
+def test_offset_sign_follows_the_iso_convention():
+    # жорстка константа, а не дзеркало реалізації: 10:00 за UTC−3 — це 13:00 UTC
+    intervals = (AttackInterval("t", "2017-07-05 10:00", "2017-07-05 10:01", VICTIM),)
+    windows = pd.DataFrame(
+        {"window_id": np.array([0], dtype=np.int32), "win_start_ts": [1499259600.0]}
+    )
+    assert label_windows(windows, intervals, dt=DT, tz_offset_hours=-3.0).tolist() == [1]
+    assert label_windows(windows, intervals, dt=DT, tz_offset_hours=3.0).tolist() == [0]
+
+
+def test_victim_packet_rate_counts_the_victim_on_either_side_of_the_edge():
+    v = ip_to_int(VICTIM)
+    lower = ip_to_int("10.0.0.9")  # тут жертва — ip_b
+    higher = ip_to_int("205.174.165.73")  # а тут ip_a
+    edges = pd.DataFrame(
+        {
+            "window_id": np.array([0, 0, 1], dtype=np.int32),
+            "ip_a": np.array([min(v, lower), min(v, higher), 1], dtype=np.uint32),
+            "ip_b": np.array([max(v, lower), max(v, higher), 2], dtype=np.uint32),
+            "packets": np.array([10, 4, 99], dtype=np.int32),
+        }
+    )
+    rate = victim_packet_rate(edges, VICTIM)
+    assert rate.loc[0] == 14  # обидва боки ребра пораховані
+    assert 1 not in rate.index  # вікно без жертви відсутнє, а не нульове
+
+
 def test_victim_packet_rate_sums_packets_touching_the_victim():
     v = ip_to_int(VICTIM)
     other = ip_to_int("10.0.0.9")
@@ -1960,8 +2061,11 @@ def test_victim_packet_rate_sums_packets_touching_the_victim():
 """Інтервали атак CIC-IDS2017 і розмітка вікон.
 
 Час в описі датасету локальний для місця захоплення, а у PCAP — unix-час, тому зсув
-задається явно параметром tz_offset_hours. Його не вгадують: вимірюють за графіком
-victim_packet_rate (див. notebooks/01-data-check.ipynb і задачу 11).
+задається явно параметром tz_offset_hours. Його не вгадують, а вимірюють: це робить
+scripts/check_timezone.py, а процедура прогону описана в задачі 13.
+
+Угода про знак: tz_offset_hours — зсув локального часу відносно UTC, як в ISO 8601,
+тобто local = UTC + offset. Для CIC-IDS2017 (Канада) він від'ємний.
 """
 
 from __future__ import annotations
@@ -2015,7 +2119,10 @@ def label_windows(
 ) -> np.ndarray:
     """1 для вікон, що перетинаються з будь-яким інтервалом атаки, інакше 0.
 
-    Вікно [w, w+dt) вважається атакованим, якщо воно перетинається з [start, end).
+    Вікно [w, w+dt) вважається атакованим, якщо воно перетинається з [start, end):
+    обидва кінці півінтервальні, тож вікно, яке лише торкається межі, не розмічається.
+    tz_offset_hours — зсув за угодою ISO (local = UTC + offset). Результат позиційний:
+    він відповідає порядку рядків переданої таблиці, а не значенням window_id.
     """
     labels = np.zeros(len(windows), dtype=np.int8)
     w_start = windows["win_start_ts"].to_numpy(dtype=np.float64)
@@ -2040,7 +2147,9 @@ def victim_packet_rate(edges: pd.DataFrame, victim_ip: str) -> pd.Series:
     """Пакети за вікно на ребрах, один із кінців яких — жертва.
 
     Потрібно для перевірки зсуву часу: пік цього ряду має накладатися на
-    задекларований інтервал атаки.
+    задекларований інтервал атаки. Ряд індексований window_id і містить лише ті вікна,
+    де жертва взагалі з'являлася: відсутній індекс — це не нуль. Споживач має зробити
+    reindex за таблицею вікон із fill_value=0, щоб дістати повну часову вісь.
     """
     v = ip_to_int(victim_ip)
     mask = (edges["ip_a"] == v) | (edges["ip_b"] == v)
@@ -2053,7 +2162,7 @@ def victim_packet_rate(edges: pd.DataFrame, victim_ip: str) -> pd.Series:
 .venv/bin/pytest tests/test_labels.py -q
 ```
 
-Очікується: `5 passed`.
+Очікується: `8 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -2084,6 +2193,7 @@ import numpy as np
 
 from specad.detectors import (
     ENTROPY_COLUMNS,
+    MAD_SCALE,
     SPECTRAL_COLUMNS,
     VOLUME_COLUMNS,
     IForestDetector,
@@ -2150,6 +2260,60 @@ def test_iforest_is_deterministic():
     assert np.allclose(a, b)
 
 
+def test_score_is_ewma_of_max_abs_z():
+    # перевіряємо саму статистику: EWMA від максимуму |z| по ознаках, а не щось схоже
+    X = np.array([[-1.0, 9.0], [0.0, 10.0], [1.0, 11.0], [0.0, 10.0], [4.0, 10.0]])
+    det = RobustZDetector(alpha=0.5).fit(X)
+    assert np.allclose(det.center_, [0.0, 10.0])
+    assert np.isclose(det.scale_[0], MAD_SCALE)  # MAD = 1, масштаб = MAD * 1.4826
+    z = np.abs(X - det.center_) / det.scale_
+    raw = z.max(axis=1)
+    expected, acc = [], raw[0]
+    for value in raw:
+        acc = 0.5 * value + 0.5 * acc
+        expected.append(acc)
+    assert np.allclose(det.score(X), expected)
+
+
+def test_ewma_starts_from_the_first_value():
+    out = ewma(np.array([5.0, 0.0, 0.0]), alpha=0.5)
+    assert np.isclose(out[0], 5.0)  # s_0 = x_0, а не нуль
+    assert np.isclose(out[1], 2.5)
+    assert np.isclose(out[2], 1.25)
+
+
+def test_downward_deviation_scores_as_well_as_upward():
+    # для базового методу за ентропією аномалія — це падіння, а не зростання
+    rng = np.random.default_rng(1)
+    X = np.column_stack([rng.normal(5.0, 0.1, 300), rng.normal(5.0, 0.1, 300)])
+    det = RobustZDetector().fit(X)
+    dropped = X.copy()
+    dropped[200, 1] = 0.5
+    assert det.score(dropped)[200] > 10.0
+
+
+def test_scale_stays_robust_when_training_data_is_contaminated():
+    # зі std замість MAD викиди в навчальних даних роздули б масштаб і сховали атаку
+    rng = np.random.default_rng(2)
+    clean = rng.normal(10.0, 1.0, 400)
+    dirty = clean.copy()
+    dirty[:20] = 1000.0
+    scale_clean = RobustZDetector().fit(np.column_stack([clean, clean])).scale_[0]
+    scale_dirty = RobustZDetector().fit(np.column_stack([dirty, dirty])).scale_[0]
+    assert abs(scale_dirty - scale_clean) < 0.2 * scale_clean
+
+
+def test_iforest_is_invariant_to_feature_scale():
+    # без стандартизації ознака з великим масштабом домінувала б над рештою
+    rng = np.random.default_rng(3)
+    base = np.column_stack([rng.normal(0.0, 1.0, 300), rng.normal(0.0, 1.0, 300)])
+    factors = np.array([1.0, 1000.0])
+    outlier = np.array([[4.0, 0.0]])
+    plain = IForestDetector().fit(base).score(outlier)[0]
+    scaled = IForestDetector().fit(base * factors).score(outlier * factors)[0]
+    assert np.isclose(plain, scaled, rtol=0.05)
+
+
 def test_time_split_is_60_20_20_and_ordered():
     train, val, test = time_split(100)
     assert (train.start, train.stop) == (0, 60)
@@ -2182,10 +2346,13 @@ from dataclasses import dataclass, field
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
+from .features import FEATURE_NAMES
+
 MAD_SCALE = 1.4826
 """Множник, що робить MAD незсуненою оцінкою σ для нормального розподілу."""
 
-SPECTRAL_COLUMNS = ("lambda1_bin", "lambda1_w", "gap_bin", "ipr_v1", "lambda2_lsym")
+SPECTRAL_COLUMNS = FEATURE_NAMES
+"""Спектральні ознаки; походять від FEATURE_NAMES, щоб набір не розійшовся з features.py."""
 VOLUME_COLUMNS = ("packets", "bytes")
 ENTROPY_COLUMNS = ("entropy_src", "entropy_dst")
 
@@ -2277,7 +2444,7 @@ def time_split(
 .venv/bin/pytest tests/test_detectors.py -q
 ```
 
-Очікується: `8 passed`.
+Очікується: `13 passed`.
 
 - [ ] **Крок 5: Коміт**
 
@@ -3079,7 +3246,9 @@ def sensitivity_table(
 
     rows: list[dict] = []
     for scenario in scenarios:
-        for n_bots in n_bots_grid:
+        # S3 — сценарій одного джерела, тож сітка кількості ботів до нього не застосовується
+        grid = (1,) if scenario == "S3" else tuple(int(x) for x in n_bots_grid)
+        for n_bots in grid:
             cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, seed=seed)
             positions = choose_start_windows(windows, n_positions, cfg.duration, seed)
             injected_edges, labels = inject_many(edges, windows, cfg, positions)
