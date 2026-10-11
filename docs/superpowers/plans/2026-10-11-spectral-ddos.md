@@ -4595,10 +4595,12 @@ def test_excluded_intervals_are_declared_and_do_not_overlap_the_dos_ones():
 
     assert set(EXCLUDED_CICIDS2017) == {"wednesday", "friday"}
     for day, intervals in EXCLUDED_CICIDS2017.items():
+        # сітка прив'язується до дати самого дня: середа і п'ятниця — різні доби
+        midnight = f"{intervals[0].start[:10]} 00:00"
         windows = pd.DataFrame(
             {
                 "window_id": np.arange(2880, dtype=np.int32),
-                "win_start_ts": ts_of("2017-07-05 00:00", -3.0) + DT * np.arange(2880),
+                "win_start_ts": ts_of(midnight, -3.0) + DT * np.arange(2880),
             }
         )
         dos = label_windows(windows, CICIDS2017[day], dt=DT, tz_offset_hours=-3.0)
