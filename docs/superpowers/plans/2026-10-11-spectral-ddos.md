@@ -7614,6 +7614,316 @@ git commit -m "Сценарій S5: структура, якої лічильн�
 
 ---
 
+### Задача 24: таблиці для розділу 4 і дешевий S5
+
+**Файли:**
+- Створити: `scripts/make_report.py`
+- Змінити: `src/specad/experiments.py` (S5 перераховує лише зачеплені вікна)
+- Тест: `tests/test_make_report_cli.py`, `tests/test_experiments.py`
+
+**Чому.** Два передостанні боргові пункти перед прогоном на реальних даних.
+
+1. **Результати прогону — це купа CSV**, із яких таблиці для розділу 4 доведеться збирати руками, а
+   робити це руками означає помилки в числах, які потім ніхто не зможе перевірити. Скрипт збирає з
+   `results/metrics/*.csv` готові таблиці в Markdown: головне порівняння AUC для D1 проти B4 за
+   сценаріями, криву recall(N) з розкидом за seed-ами, теоретичний N* проти емпіричного порога,
+   метрики на реальних атаках, точність локалізації та вартість вікна. Кожна таблиця підписана тим,
+   звідки взялася, тож число в роботі завжди можна прослідкувати до файлу.
+2. **Сценарій S5 перераховує ознаки цілого дня** для кожної сторони блоку, тоді як блок зачіпає
+   кілька вікон із тисяч. На денному файлі це хвилини на одну комірку сітки. Той самий прийом, що
+   вже застосований для зіркових сценаріїв (`only_windows`), робить це секундами — за умови, що
+   результат збігається з повним перерахунком до біта.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+`tests/test_make_report_cli.py`:
+
+```python
+"""Скрипт звіту збирає таблиці розділу 4 з CSV експериментів."""
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "make_report.py"
+
+
+def write_e1(path: Path) -> None:
+    rows = []
+    for scenario in ("S2", "S5"):
+        for n_bots in (12, 100):
+            for detector, auc, recall in (("D1", 0.99, 1.0), ("B4", 0.20, 0.05)):
+                for seed in (0, 1):
+                    rows.append(
+                        {
+                            "scenario": scenario,
+                            "n_bots": n_bots,
+                            "block_side": n_bots if scenario == "S5" else 0,
+                            "seed": seed,
+                            "detector": detector,
+                            "recall": recall,
+                            "auc_attack_vs_surge": auc,
+                            "surge_alarm_rate": 0.05,
+                            "fpr_heldout": 0.01,
+                            "n_star": 40.0,
+                            "k_effective": 3.3,
+                            "dt_label": 30,
+                        }
+                    )
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+
+def test_report_builds_the_main_comparison(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    write_e1(metrics / "E1_w30.csv")
+    out = tmp_path / "chapter4.md"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--metrics-dir", str(metrics), "--out", str(out)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    # головне порівняння: AUC спектрального детектора проти лічильника степеня
+    assert "D1 проти B4" in text
+    assert "S5" in text and "S2" in text
+    # числа беруться з файлу, а не вигадуються
+    assert "0.99" in text and "0.20" in text
+    # кожна таблиця посилається на джерело
+    assert "E1_w30.csv" in text
+
+
+def test_report_says_plainly_when_a_file_is_missing(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    out = tmp_path / "chapter4.md"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--metrics-dir", str(metrics), "--out", str(out)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    # відсутній експеримент не вигадується і не ховається
+    assert "E1" in text and ("немає" in text or "не знайдено" in text)
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_block_scenario_patched_table_matches_a_full_recompute():
+    # дешевий перерахунок для S5 не має права змінювати числа експерименту
+    from specad.injection import BlockConfig
+    from specad.pipeline import add_coordinated_blocks, compute_feature_table
+
+    edges, windows = background(30)
+    clean = compute_feature_table(edges, windows)
+    cfg = BlockConfig(n_sources=8, n_targets=8, seed=0)
+    block_edges, block_windows, labels = add_coordinated_blocks(edges, windows, cfg, [7, 19])
+    full = compute_feature_table(block_edges, block_windows, labels=labels)
+
+    from specad.experiments import _patched_block_table
+
+    patched = _patched_block_table(clean, block_edges, block_windows, labels, [7, 19], "log")
+    pd.testing.assert_frame_equal(patched[full.columns], full)
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_make_report_cli.py tests/test_experiments.py -q
+```
+
+Очікується: немає файлу `scripts/make_report.py` і немає `_patched_block_table`.
+
+- [ ] **Крок 3: Дешевий перерахунок для S5 у `src/specad/experiments.py`**
+
+```python
+def _patched_block_table(
+    clean: pd.DataFrame,
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    labels: np.ndarray,
+    positions: Sequence[int],
+    weight: str,
+) -> pd.DataFrame:
+    """Таблиця ознак для дня з блоками, перераховуючи лише зачеплені вікна.
+
+    Той самий прийом, що й у feature_table_with_injection: блок зачіпає кілька вікон із
+    тисяч, а повний перерахунок дня коштує хвилини. Рівність повному перерахунку перевіряє
+    test_block_scenario_patched_table_matches_a_full_recompute — оптимізація, що змінює
+    числа експерименту, була б гіршою за повільний перебір.
+    """
+    patch = compute_feature_table(
+        edges, windows, weight=weight, labels=labels, only_windows=sorted(set(int(p) for p in positions))
+    )
+    table = clean.copy()
+    table["label"] = labels
+    table = table.set_index("window_id")
+    patch = patch.set_index("window_id")
+    table.loc[patch.index, patch.columns] = patch
+    table = table.reset_index()
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
+```
+
+(`FEATURE_DTYPES` імпортується з `.pipeline`)
+
+У гілці S5 всередині `sensitivity_table` повний виклик замінюється на:
+
+```python
+                        features = _patched_block_table(
+                            evaluated_clean, block_edges, block_windows, labels, positions, weight
+                        )
+```
+
+- [ ] **Крок 4: Реалізувати `scripts/make_report.py`**
+
+```python
+#!/usr/bin/env python3
+"""Збирає таблиці розділу 4 з CSV експериментів.
+
+Кожна таблиця підписана файлом, з якого взята, щоб будь-яке число в роботі можна було
+прослідкувати до джерела. Відсутній експеримент не вигадується: у звіті так і написано.
+
+Приклад:
+    .venv/bin/python scripts/make_report.py --metrics-dir results/metrics --out docs/results/chapter4.md
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import pandas as pd
+
+
+def read_experiment(metrics_dir: Path, prefix: str) -> tuple[pd.DataFrame | None, str]:
+    """Перший CSV, що починається з prefix; повертає (таблиця, назва файлу)."""
+    matches = sorted(metrics_dir.glob(f"{prefix}*.csv"))
+    if not matches:
+        return None, ""
+    return pd.read_csv(matches[0]), matches[0].name
+
+
+def markdown_table(frame: pd.DataFrame, floats: str = "{:.3f}") -> str:
+    shown = frame.copy()
+    for column in shown.columns:
+        if pd.api.types.is_float_dtype(shown[column]):
+            shown[column] = shown[column].map(lambda value: floats.format(value))
+    header = "| " + " | ".join(str(c) for c in shown.columns) + " |"
+    rule = "|" + "|".join("---" for _ in shown.columns) + "|"
+    rows = [
+        "| " + " | ".join(str(value) for value in record) + " |"
+        for record in shown.itertuples(index=False)
+    ]
+    return "\n".join([header, rule, *rows])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="таблиці розділу 4 з результатів експериментів")
+    ap.add_argument("--metrics-dir", default="results/metrics")
+    ap.add_argument("--out", default="docs/results/chapter4.md")
+    args = ap.parse_args()
+
+    metrics_dir = Path(args.metrics_dir)
+    parts: list[str] = ["# Таблиці до розділу 4", ""]
+
+    e1, e1_name = read_experiment(metrics_dir, "E1")
+    parts += ["## Головне порівняння: D1 проти B4", ""]
+    if e1 is None:
+        parts += ["Результатів E1 у `" + str(metrics_dir) + "` немає — експеримент ще не прогнано.", ""]
+    else:
+        parts += [f"Джерело: `{e1_name}`.", ""]
+        main_cols = ["scenario", "detector", "auc_attack_vs_surge", "recall", "fpr_heldout"]
+        available = [c for c in main_cols if c in e1.columns]
+        summary = (
+            e1[e1["detector"].isin(["D1", "B4"])][available]
+            .groupby([c for c in ("scenario", "detector") if c in available], as_index=False)
+            .mean(numeric_only=True)
+        )
+        parts += [markdown_table(summary), ""]
+        if {"scenario", "n_bots", "detector", "recall"} <= set(e1.columns):
+            parts += ["### Крива recall за кількістю джерел", ""]
+            curve = (
+                e1.groupby(["scenario", "n_bots", "detector"], as_index=False)["recall"]
+                .agg(["mean", "min", "max"])
+                .reset_index()
+            )
+            parts += [markdown_table(curve), ""]
+        if {"n_star", "scenario"} <= set(e1.columns):
+            parts += ["### Теоретичний поріг N*", ""]
+            star = e1.groupby("scenario", as_index=False)[
+                [c for c in ("n_star", "k_effective", "victim_degree") if c in e1.columns]
+            ].first()
+            parts += [markdown_table(star), ""]
+
+    for prefix, title in (("E2", "Реальні атаки"), ("E3", "Абляції"), ("E4", "Вартість вікна")):
+        table, name = read_experiment(metrics_dir, prefix)
+        parts += [f"## {title} ({prefix})", ""]
+        if table is None:
+            parts += [f"Результатів {prefix} немає — експеримент ще не прогнано.", ""]
+            continue
+        parts += [f"Джерело: `{name}`.", ""]
+        if prefix == "E4":
+            cost = table[[c for c in ("n_nodes", "n_edges", "seconds") if c in table.columns]]
+            parts += [markdown_table(cost.describe().reset_index(), "{:.4f}"), ""]
+        elif prefix == "E3" and {"ablation", "detector", "recall"} <= set(table.columns):
+            parts += [
+                markdown_table(
+                    table.groupby(["ablation", "detector"], as_index=False)["recall"].mean()
+                ),
+                "",
+            ]
+        else:
+            columns = [
+                c
+                for c in (
+                    "detector",
+                    "precision",
+                    "recall",
+                    "f1",
+                    "fpr_all_windows",
+                    "mean_delay_windows",
+                    "top1_accuracy",
+                    "top3_accuracy",
+                )
+                if c in table.columns
+            ]
+            parts += [markdown_table(table[columns]), ""]
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(parts))
+    print(f"готово: {out}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- [ ] **Крок 5: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+- [ ] **Крок 6: Доповнити задачу 13 і README**
+
+У задачі 13 після кроку 8 додається крок: `scripts/make_report.py` збирає таблиці розділу 4, і
+саме з цього файлу числа переносяться в текст. У README — той самий рядок у розділі про етап 3.
+
+- [ ] **Крок 7: Коміт**
+
+```bash
+git add src/specad scripts tests docs README.md
+git commit -m "Таблиці розділу 4 збираються зі результатів, S5 перераховує лише зачеплені вікна"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
