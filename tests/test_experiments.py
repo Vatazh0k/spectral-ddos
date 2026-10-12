@@ -1,6 +1,7 @@
 """Експериментальні функції: калібрування, оцінювання, чутливість, вартість."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from specad.detectors import (
     MAD_SCALE,
@@ -45,9 +46,9 @@ def normal_features(n: int = 200, seed: int = 0) -> pd.DataFrame:
     )
 
 
-def test_detector_specs_cover_d1_d2_b1_b2():
+def test_detector_specs_cover_d1_d2_b1_b2_b3():
     names = [s.name for s in DETECTOR_SPECS]
-    assert names == ["D1", "D2", "B1", "B2"]
+    assert names == ["D1", "D2", "B1", "B2", "B3"]
     assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["D1"] == SPECTRAL_COLUMNS
     assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["B1"] == VOLUME_COLUMNS
 
@@ -307,3 +308,49 @@ def test_s4_grid_is_extended_to_5000_sources():
         n_positions=2, seeds=(0,),
     )
     assert other["n_bots"].unique().tolist() == [10]  # інші сценарії сітку не розширюють
+
+
+def test_structural_baseline_is_part_of_the_comparison():
+    names = [spec.name for spec in DETECTOR_SPECS]
+    assert names == ["D1", "D2", "B1", "B2", "B3"]
+    structural = next(spec for spec in DETECTOR_SPECS if spec.name == "B3")
+    assert structural.columns == ("n_nodes", "n_edges", "max_degree")
+
+
+def test_non_finite_features_are_rejected_instead_of_poisoning_the_scores():
+    # EWMA переносить NaN уперед, тож одне значення зіпсувало б усі подальші оцінки
+    features = normal_features(200)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec)
+    broken = features.copy()
+    broken.loc[50, "lambda1_bin"] = np.nan
+    with pytest.raises(ValueError, match="скінченн"):
+        evaluate_on(broken, spec, det, thr)
+
+
+def test_calibration_rejects_non_finite_features_too():
+    # те саме правило діє й на навчанні: NaN у train-частині зіпсував би медіану й MAD
+    features = normal_features(200)
+    features.loc[10, "lambda1_bin"] = np.inf
+    with pytest.raises(ValueError, match="скінченн"):
+        calibrate(features, DETECTOR_SPECS[0])
+
+
+def test_localization_mask_requires_an_alarm():
+    # інакше локалізація рахувалася б і у вікнах, які детектор пропустив
+    from specad.pipeline import compute_feature_table, inject_many
+    from specad.injection import config_for
+
+    edges, windows = background(60)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=200, victim=VICTIM)
+    attacked_edges, attacked_windows, labels = inject_many(edges, windows, cfg, positions=[40])
+    attacked = compute_feature_table(attacked_edges, attacked_windows, labels=labels)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(clean, spec)
+    detected = evaluate_on(attacked, spec, det, thr, victim=VICTIM)
+    assert detected["localized_windows"] == 1
+    # з недосяжно високим порогом тривог немає, тож і локалізувати нічого
+    missed = evaluate_on(attacked, spec, det, float("inf"), victim=VICTIM)
+    assert missed["localized_windows"] == 0
+    assert np.isnan(missed["top1_accuracy"])

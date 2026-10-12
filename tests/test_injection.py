@@ -1,4 +1,6 @@
 """Синтетична інжекція DDoS на рівні агрегатів ребер вікна."""
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,8 +11,10 @@ from specad.injection import (
     choose_start_windows,
     config_for,
     inject,
+    position_seed,
 )
 from specad.ipaddr import ip_to_int
+from specad.pipeline import inject_many
 
 VICTIM = ip_to_int("192.168.10.50")
 
@@ -169,7 +173,7 @@ def test_injection_updates_the_window_summary():
     edges_df = background()
     windows = windows_for(background())
     cfg = config_for("S1", n_bots=40, victim=VICTIM)
-    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=3, median_packets=100.0)
+    out_edges, out_windows, _ = inject_many(edges_df, windows, cfg, [3])
     before = windows.loc[windows["window_id"] == 3].iloc[0]
     after = out_windows.loc[out_windows["window_id"] == 3].iloc[0]
     added_packets = out_edges[(out_edges["window_id"] == 3) & (out_edges["packets"] != 100)]["packets"].sum()
@@ -193,7 +197,7 @@ def test_injection_into_a_window_without_edges_works():
     # підсумок порожнього вікна теж порожній, інакше фікстура суперечила б сама собі
     windows.loc[windows["window_id"] == 5, ["packets", "bytes", "n_nodes", "n_edges"]] = 0
     cfg = config_for("S1", n_bots=20, victim=VICTIM)
-    out_edges, out_windows = inject(edges_df, windows, cfg, start_window=5, median_packets=100.0)
+    out_edges, out_windows, _ = inject_many(edges_df, windows, cfg, [5])
     injected = out_edges[out_edges["window_id"] == 5]
     assert len(injected) == 20
     assert injected["win_start_ts"].unique().tolist() == [windows.loc[5, "win_start_ts"]]
@@ -204,8 +208,6 @@ def test_injection_into_a_window_without_edges_works():
 def test_positions_of_different_seeds_use_different_botnets():
     # seed позиції мусить залежати від обох чисел: інакше seed 0 з позицією 1 і seed 1 з
     # позицією 0 давали б той самий ботнет, і повтори в E1 були б корельовані
-    from specad.pipeline import inject_many
-
     edges = background()
     windows = windows_for(background())
     first, _, _ = inject_many(edges, windows, config_for("S1", n_bots=10, victim=VICTIM, seed=0), [1, 2])
@@ -224,3 +226,24 @@ def test_bot_ips_refuses_instead_of_looping_forever():
     # а не нескінченний цикл
     with pytest.raises(ValueError, match="діапазон"):
         bot_ips(200_000, seed=0, exclude=set())
+
+
+def test_inject_many_equals_calling_inject_per_position():
+    # робочий шлях — inject_many; ця перевірка не дає їм розійтися
+    edges_df = background()
+    windows = windows_for(background())
+    cfg = config_for("S1", n_bots=15, victim=VICTIM, seed=4)
+    many_edges, many_windows, labels = inject_many(edges_df, windows, cfg, [2, 6])
+
+    step_edges, step_windows = edges_df, windows
+    for i, start in enumerate([2, 6]):
+        step_edges, step_windows = inject(
+            step_edges,
+            step_windows,
+            replace(cfg, seed=position_seed(cfg.seed, i)),
+            start_window=start,
+            median_packets=100.0,
+        )
+    pd.testing.assert_frame_equal(many_edges, step_edges)
+    pd.testing.assert_frame_equal(many_windows, step_windows)
+    assert labels.sum() == 2

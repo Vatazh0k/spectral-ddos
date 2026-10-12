@@ -18,6 +18,7 @@ from .detectors import (
     ENTROPY_COLUMNS,
     MAD_SCALE,
     SPECTRAL_COLUMNS,
+    STRUCTURE_COLUMNS,
     VOLUME_COLUMNS,
     IForestDetector,
     RobustZDetector,
@@ -46,6 +47,7 @@ DETECTOR_SPECS = (
     DetectorSpec("D2", SPECTRAL_COLUMNS, "iforest"),
     DetectorSpec("B1", VOLUME_COLUMNS, "robust_z"),
     DetectorSpec("B2", ENTROPY_COLUMNS, "robust_z"),
+    DetectorSpec("B3", STRUCTURE_COLUMNS, "robust_z"),
 )
 
 
@@ -58,6 +60,19 @@ def build_detector(spec: DetectorSpec):
     raise ValueError(f"невідомий вид детектора: {spec.kind!r}")
 
 
+def _finite_matrix(features: pd.DataFrame, spec: DetectorSpec) -> np.ndarray:
+    """Матриця ознак детектора з перевіркою скінченності.
+
+    EWMA переносить NaN уперед, тож одне нескінченне значення зіпсувало б усі подальші
+    оцінки, і збій виглядав би як тиха втрата чутливості, а не як помилка.
+    """
+    X = features[list(spec.columns)].to_numpy(dtype=np.float64)
+    if not np.isfinite(X).all():
+        bad = [name for i, name in enumerate(spec.columns) if not np.isfinite(X[:, i]).all()]
+        raise ValueError(f"ознаки детектора {spec.name} мусять бути скінченними; не такі: {bad}")
+    return X
+
+
 def calibrate(normal_features: pd.DataFrame, spec: DetectorSpec, fpr_target: float = 0.01):
     """Навчання на train-частині нормального дня і поріг на val-частині.
 
@@ -65,7 +80,7 @@ def calibrate(normal_features: pd.DataFrame, spec: DetectorSpec, fpr_target: flo
     у RobustZDetector причинне, тож оцінювання самого зрізу перезапустило б згладжування
     з його першого вікна і дало б поріг, не порівнянний з оцінками на повному ряді.
     """
-    X = normal_features[list(spec.columns)].to_numpy(dtype=np.float64)
+    X = _finite_matrix(normal_features, spec)
     train, val, _ = time_split(len(X))
     det = build_detector(spec).fit(X[train])
     return det, choose_threshold(det.score(X)[val], fpr_target)
@@ -88,7 +103,7 @@ def evaluate_on(
     беруться числа для твердження новизни про локалізацію жертви. Маска — атаковані вікна,
     у яких детектор підняв тривогу: локалізувати жертву у пропущеному вікні сенсу не має.
     """
-    X = features[list(spec.columns)].to_numpy(dtype=np.float64)
+    X = _finite_matrix(features, spec)
     scores = detector.score(X)
     y_pred = alarms(scores, threshold).astype(int)
     y_true = features["label"].to_numpy().astype(int)
@@ -120,7 +135,12 @@ def evaluate_on(
 def detectability_threshold(
     normal_lambda1: np.ndarray, victim_degree: float, k: float = 3.0
 ) -> float:
-    """N* з умови Т4: найменша кількість джерел, за якої sqrt(d_v + N) > μ̂ + k·σ̂."""
+    """N* з умови Т4: найменша кількість джерел, за якої sqrt(d_v + N) > μ̂ + k·σ̂.
+
+    Це поріг для типових (медіанних) умов фону, а не гарантія виявлення: базова оцінка й
+    степінь жертви беруться медіанними, тож приблизно для половини вікон умови гірші.
+    Заміри: при N ≈ N* recall близько 0.62, а 1.0 досягається приблизно при 1.5·N*.
+    """
     x = np.asarray(normal_lambda1, dtype=np.float64)
     center = float(np.median(x))
     sigma = float(np.median(np.abs(x - center)) * MAD_SCALE)

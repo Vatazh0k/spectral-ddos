@@ -52,8 +52,8 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
     assert {"seed", "volume_ratio", "fpr_heldout", "fpr_all_windows", "k_effective"} <= set(table.columns)
     assert sorted(table["seed"].unique()) == [0, 1]
-    # два сценарії × дві сітки N × чотири детектори × два seed-и з команди вище
-    assert len(table) == 2 * 2 * 4 * 2
+    # два сценарії × дві сітки N × п'ять детекторів × два seed-и з команди вище
+    assert len(table) == 2 * 2 * 5 * 2
     assert table["dt_label"].unique().tolist() == [30]
     assert (tmp_path / "figures" / "E1_w30.pdf").exists()
 
@@ -86,7 +86,7 @@ def test_e2_writes_metrics_for_every_detector(tmp_path):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E2.csv")
-    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2"]
+    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2", "B3"]
     assert {"precision", "recall", "f1", "fpr_all_windows", "mean_delay_windows"} <= set(table.columns)
     assert (tmp_path / "figures" / "E2.pdf").exists()
     assert {"top1_accuracy", "top3_accuracy", "localized_windows"} <= set(table.columns)

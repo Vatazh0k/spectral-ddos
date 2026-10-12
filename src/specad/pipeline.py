@@ -26,6 +26,7 @@ FEATURE_DTYPES = {
     "duration": "int32",
     "positions": "int32",
     "bytes_per_packet": "int32",
+    "packets_per_bot": "int32",
 }
 """Колонки, які pandas інакше вивів би як int64; решта — float64, рядки або списки."""
 
@@ -41,6 +42,7 @@ def inject_many(
     windows: pd.DataFrame,
     cfg: InjectionConfig,
     positions: Sequence[int],
+    median_packets: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Інжекція в кілька початкових вікон.
 
@@ -51,7 +53,26 @@ def inject_many(
     Seed кожної позиції походить від (cfg.seed, номер позиції), тож ботнети різні й між
     позиціями, і між повторами, але все лишається відтворюваним.
     """
-    median_packets = median_window_packets(windows)
+    attacks = [
+        (replace(cfg, seed=position_seed(cfg.seed, i)), int(start))
+        for i, start in enumerate(positions)
+    ]
+    return apply_attacks(edges, windows, attacks, median_packets)
+
+
+def apply_attacks(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    attacks: Sequence[tuple[InjectionConfig, int]],
+    median_packets: float | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Спільний крок інжекції: кожна атака — це (конфігурація з уже готовим seed, початкове вікно).
+
+    І inject_many, і injection.inject йдуть через цю функцію, тож оновлення підсумків вікон
+    (пакети, байти, NaN в ентропіях, n_nodes/n_edges) існує в одному місці.
+    """
+    if median_packets is None:
+        median_packets = median_window_packets(windows)
     labels = np.zeros(len(windows), dtype=np.int8)
     id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
     ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
@@ -59,13 +80,12 @@ def inject_many(
 
     exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
     frames = [edges]
-    for i, start in enumerate(positions):
-        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+    for cfg_i, start in attacks:
         bots = bot_ips(cfg_i.n_bots, cfg_i.seed, exclude)
         exclude |= set(int(ip) for ip in bots)
         per_bot = packets_per_bot(cfg_i, median_packets)
         for offset in range(cfg_i.duration):
-            wid = int(start) + offset
+            wid = start + offset
             if wid not in ts_by_window:
                 raise ValueError(f"вікна {wid} немає в таблиці вікон")
             frames.append(_attack_frame(cfg_i, wid, ts_by_window[wid], per_bot, bots))

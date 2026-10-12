@@ -31,9 +31,10 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from specad.injection import choose_start_windows, config_for  # noqa: E402
+from specad.injection import packets_per_bot as realized_packets  # noqa: E402
 from specad.ipaddr import ip_to_int  # noqa: E402
 from specad.labels import CICIDS2017, EXCLUDED_CICIDS2017, label_windows  # noqa: E402
-from specad.pipeline import compute_feature_table, inject_many  # noqa: E402
+from specad.pipeline import compute_feature_table, inject_many, median_window_packets  # noqa: E402
 
 
 def main() -> None:
@@ -66,6 +67,12 @@ def main() -> None:
 
     edges = pd.read_parquet(args.edges)
     windows = pd.read_parquet(args.windows)
+    # крок вікон у даних мусить відповідати --dt: інакше в таблицю пішов би неправильний
+    # розмір вікна, а розмітка реальних атак зсунулася б на межах інтервалів
+    if len(windows) > 1:
+        step = float(np.median(np.diff(windows["win_start_ts"].to_numpy())))
+        if abs(step - args.dt) > 1e-6:
+            ap.error(f"--dt {args.dt} не відповідає крокові вікон у даних ({step})")
     labels = None
     excluded = None
     # усе, що визначає числа в таблиці, лягає в таблицю: артефакт має казати, як його отримано
@@ -77,6 +84,7 @@ def main() -> None:
         "positions": 0,
         "seed": args.seed,
         "bytes_per_packet": 0,
+        "packets_per_bot": 0,
         "dt": args.dt,
         "tz_offset": float("nan"),
     }
@@ -87,7 +95,11 @@ def main() -> None:
             overrides["volume_ratio"] = args.volume_ratio
         cfg = config_for(args.inject, n_bots=args.n_bots, victim=ip_to_int(args.victim), **overrides)
         positions = choose_start_windows(windows, args.positions, cfg.duration, args.seed)
-        edges, windows, labels = inject_many(edges, windows, cfg, positions)
+        # медіана береться з вікон ДО інжекції й передається в inject_many явно: записане число
+        # пакетів на бота мусить бути тим самим, що дало ребра, а не порахованим із вікон,
+        # у які атаку вже додано
+        median_packets = median_window_packets(windows)
+        edges, windows, labels = inject_many(edges, windows, cfg, positions, median_packets)
         meta.update(
             {
                 "scenario": cfg.scenario,
@@ -96,6 +108,9 @@ def main() -> None:
                 "duration": cfg.duration,
                 "positions": len(positions),
                 "bytes_per_packet": cfg.bytes_per_packet,
+                # фактична, а не замовлена інтенсивність: при великому N межа «щонайменше
+                # один пакет на бота» робить різні volume_ratio однаковими за фактом
+                "packets_per_bot": realized_packets(cfg, median_packets),
             }
         )
     elif args.day in CICIDS2017:

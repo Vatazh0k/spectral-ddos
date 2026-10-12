@@ -107,3 +107,12 @@ def test_window_features_decomposes_the_binary_adjacency_once(monkeypatch):
     monkeypatch.setattr(spectral, "eigsh", counting)
     window_features(star_edges(300, packets=5))  # 301 вершина > DENSE_LIMIT; ваги log ≠ 1
     assert sum(on_binary) == 1
+
+
+def test_max_degree_is_reported_and_bounds_lambda1():
+    # √Δ ≤ λ₁ ≤ Δ — саме тому максимальний степінь є природним конкурентом λ₁
+    f = window_features(star_edges(120))
+    assert f["max_degree"] == 120
+    assert np.sqrt(f["max_degree"]) <= f["lambda1_bin"] + 1e-9
+    assert f["lambda1_bin"] <= f["max_degree"] + 1e-9
+    assert window_features(star_edges(0))["max_degree"] == 0

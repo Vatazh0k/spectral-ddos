@@ -237,3 +237,37 @@ def test_injection_run_on_a_dataset_day_does_not_need_a_tz_offset(tmp_path):
     table = pd.read_parquet(out_path)
     assert (table["scenario"] == "S1").all() and table["label"].sum() == 2
     assert np.isnan(table["tz_offset"]).all()
+
+
+def test_recorded_window_length_must_match_the_data(tmp_path):
+    # файл із вікнами по 60 с, прогнаний із типовим --dt 30, записував би dt = 30.0
+    edges, windows = background(6)
+    windows["win_start_ts"] = 1000.0 + 60.0 * np.arange(6)
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--out", str(tmp_path / "f.parquet"), "--dt", "30",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 2 and "--dt" in proc.stderr
+
+
+def test_realized_packets_per_bot_is_recorded(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    out_path = tmp_path / "f.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path), "--out", str(out_path),
+        "--inject", "S2", "--n-bots", "500", "--victim", "192.168.10.50",
+        "--positions", "2", "--dt", "30",
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_parquet(out_path)
+    # 500 ботів при медіані 300 пакетів: бюджет обсягу менший за межу «один пакет на бота»
+    assert table["packets_per_bot"].iloc[0] == 1

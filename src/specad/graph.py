@@ -86,3 +86,14 @@ def node_packet_entropy(edges: pd.DataFrame) -> float:
         return 0.0
     p = per_node[per_node > 0] / total
     return float(-(p * np.log2(p)).sum()) + 0.0
+
+
+def max_degree(A: sp.csr_matrix) -> int:
+    """Максимальний степінь вершини графа вікна.
+
+    Природний неспектральний конкурент λ₁: для простого графа √Δ ≤ λ₁ ≤ Δ, тож порівняння
+    зі спектром без цієї величини було б неповним (базовий метод B3).
+    """
+    if A.shape[0] == 0:
+        return 0
+    return int(A.getnnz(axis=1).max())
