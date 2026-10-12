@@ -542,17 +542,17 @@ def test_block_scenario_patched_table_matches_a_full_recompute():
     block_edges, block_windows, labels = add_coordinated_blocks(edges, windows, cfg, [7, 19])
     full = compute_feature_table(block_edges, block_windows, labels=labels)
 
-    from specad.experiments import _patched_block_table
+    from specad.experiments import _patched_feature_table
 
-    patched = _patched_block_table(clean, block_edges, block_windows, labels, [7, 19], "log")
+    patched = _patched_feature_table(clean, block_edges, block_windows, [7, 19], "log", labels=labels)
     pd.testing.assert_frame_equal(patched[full.columns], full)
 
 
 @pytest.mark.parametrize("weight", ["bin", "log", "raw"])
 @pytest.mark.parametrize("side", [6, 12, 24])
-def test_patched_block_table_matches_for_every_side_and_weight(side, weight):
+def test_patched_feature_table_block_matches_for_every_side_and_weight(side, weight):
     # перевірка однієї сторони блоку й однієї ваги нічого не каже про решту сітки E1/E3
-    from specad.experiments import _patched_block_table
+    from specad.experiments import _patched_feature_table
     from specad.injection import BlockConfig
     from specad.pipeline import add_coordinated_blocks
 
@@ -561,14 +561,16 @@ def test_patched_block_table_matches_for_every_side_and_weight(side, weight):
     cfg = BlockConfig(n_sources=side, n_targets=side, seed=3)
     block_edges, block_windows, labels = add_coordinated_blocks(edges, windows, cfg, [2, 7, 8, 29])
     full = compute_feature_table(block_edges, block_windows, weight=weight, labels=labels)
-    patched = _patched_block_table(clean, block_edges, block_windows, labels, [2, 7, 8, 29], weight)
+    patched = _patched_feature_table(
+        clean, block_edges, block_windows, [2, 7, 8, 29], weight, labels=labels
+    )
     pd.testing.assert_frame_equal(patched[full.columns], full)
 
 
-def test_patched_block_table_handles_a_block_in_a_window_without_background_edges():
+def test_patched_feature_table_block_handles_a_block_in_a_window_without_background_edges():
     # у справжньому дні трапляються вікна без трафіку: рядок у таблиці вікон є, ребер немає.
     # Чисті ознаки такого вікна — ознаки порожнього графа, і заплатка мусить їх замінити
-    from specad.experiments import _patched_block_table
+    from specad.experiments import _patched_feature_table
     from specad.injection import BlockConfig
     from specad.pipeline import add_coordinated_blocks
 
@@ -584,17 +586,17 @@ def test_patched_block_table_handles_a_block_in_a_window_without_background_edge
     assert (block_edges["window_id"] == 7).sum() == 64  # у вікні лише блок
 
     full = compute_feature_table(block_edges, block_windows, labels=labels)
-    patched = _patched_block_table(clean, block_edges, block_windows, labels, [7, 19], "log")
+    patched = _patched_feature_table(clean, block_edges, block_windows, [7, 19], "log", labels=labels)
     pd.testing.assert_frame_equal(patched[full.columns], full)
     # і заплатка справді змінила це вікно, а не повернула ознаки порожнього графа
     assert patched.loc[patched["window_id"] == 7, "n_edges"].item() == 64
     assert clean.loc[clean["window_id"] == 7, "n_edges"].item() == 0
 
 
-def test_patched_block_table_matches_on_a_noisy_day_with_surges_under_the_block():
+def test_patched_feature_table_block_matches_on_a_noisy_day_with_surges_under_the_block():
     # так S5 і працює: блок кладеться на день зі спалахами, а «чистою» таблицею служить
     # таблиця цього дня зі спалахами. Один зі спалахів збігається з вікном блоку
-    from specad.experiments import _patched_block_table
+    from specad.experiments import _patched_feature_table
     from specad.injection import BlockConfig, SurgeConfig
     from specad.pipeline import add_benign_surges, add_coordinated_blocks
 
@@ -609,7 +611,9 @@ def test_patched_block_table_matches_on_a_noisy_day_with_surges_under_the_block(
         surge_edges, surge_windows, cfg, positions
     )
     full = compute_feature_table(block_edges, block_windows, labels=labels)
-    patched = _patched_block_table(day, block_edges, block_windows, labels, positions, "log")
+    patched = _patched_feature_table(
+        day, block_edges, block_windows, positions, "log", labels=labels
+    )
     pd.testing.assert_frame_equal(patched[full.columns], full)
     # блок справді змінив числа вікна 10, інакше перевірка нічого б не доводила
     assert patched.loc[patched["window_id"] == 10, "lambda1_bin"].item() != (
@@ -617,8 +621,8 @@ def test_patched_block_table_matches_on_a_noisy_day_with_surges_under_the_block(
     )
 
 
-def test_patched_block_table_does_not_touch_the_clean_table_it_was_given():
-    from specad.experiments import _patched_block_table
+def test_patched_feature_table_block_does_not_touch_the_clean_table_it_was_given():
+    from specad.experiments import _patched_feature_table
     from specad.injection import BlockConfig
     from specad.pipeline import add_coordinated_blocks
 
@@ -627,5 +631,130 @@ def test_patched_block_table_does_not_touch_the_clean_table_it_was_given():
     snapshot = clean.copy(deep=True)
     cfg = BlockConfig(n_sources=8, n_targets=8, seed=0)
     block_edges, block_windows, labels = add_coordinated_blocks(edges, windows, cfg, [5])
-    _patched_block_table(clean, block_edges, block_windows, labels, [5], "log")
+    _patched_feature_table(clean, block_edges, block_windows, [5], "log", labels=labels)
     pd.testing.assert_frame_equal(clean, snapshot)
+
+
+def test_patched_table_serves_both_blocks_and_surges():
+    # один помічник замість двох шляхів: гарантія рівності повному перерахунку мусить бути одна
+    from specad.experiments import _patched_feature_table
+    from specad.injection import BlockConfig, SurgeConfig
+    from specad.pipeline import add_benign_surges, add_coordinated_blocks, compute_feature_table
+
+    edges, windows = background(30)
+    clean = compute_feature_table(edges, windows)
+
+    block_edges, block_windows, labels = add_coordinated_blocks(
+        edges, windows, BlockConfig(n_sources=8, n_targets=8, seed=0), [7, 19]
+    )
+    patched_block = _patched_feature_table(
+        clean, block_edges, block_windows, [7, 19], "log", labels=labels
+    )
+    full_block = compute_feature_table(block_edges, block_windows, labels=labels)
+    pd.testing.assert_frame_equal(patched_block[full_block.columns], full_block)
+
+    surge_edges, surge_windows, mask = add_benign_surges(
+        edges, windows, SurgeConfig(n_clients=60, n_servers=3), [4, 11]
+    )
+    patched_surge = _patched_feature_table(clean, surge_edges, surge_windows, [4, 11], "log")
+    full_surge = compute_feature_table(surge_edges, surge_windows)
+    pd.testing.assert_frame_equal(patched_surge[full_surge.columns], full_surge)
+
+
+def test_surge_day_is_not_recomputed_in_full():
+    # із --surges виграш від кешу не повинен зникати
+    import time
+
+    edges, windows = background(400)
+    started = time.perf_counter()
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(50, 100), victim=VICTIM,
+        n_positions=5, seeds=(0,), n_surges=10,
+    )
+    elapsed = time.perf_counter() - started
+    assert len(table) == 2 * len(DETECTOR_SPECS)
+    # повний перерахунок дня для кожного значення сітки коштував би помітно більше;
+    # межа вибрана з великим запасом, щоб тест не ловив шум машини
+    assert elapsed < 30.0, elapsed
+
+
+@pytest.mark.parametrize("weight", ["bin", "log", "raw"])
+def test_patched_feature_table_surge_matches_for_every_weight_on_a_noisy_day(weight):
+    # спалахи крутяться по всій сітці ваг E3, а не лише на "log" і не лише на сталому фоні
+    from specad.experiments import _patched_feature_table, busiest_nodes
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = noisy_day(60)
+    clean = compute_feature_table(edges, windows, weight=weight)
+    cfg = SurgeConfig(n_clients=50, n_servers=3, packets_per_client=3)
+    positions = [3, 17, 18, 59]  # сусідні вікна й останнє вікно дня
+    surge_edges, surge_windows, mask = add_benign_surges(
+        edges, windows, cfg, positions, targets=busiest_nodes(edges, 3)
+    )
+    full = compute_feature_table(surge_edges, surge_windows, weight=weight)
+    patched = _patched_feature_table(clean, surge_edges, surge_windows, positions, weight)
+    pd.testing.assert_frame_equal(patched[full.columns], full)
+    # спалахи справді змінили числа, інакше рівність нічого б не доводила
+    assert (patched.loc[mask, "lambda1_bin"].to_numpy() != clean.loc[mask, "lambda1_bin"].to_numpy()).all()
+    # мітки не з'являються: спалах — нормальний трафік
+    assert (patched["label"] == 0).all()
+
+
+def test_patched_feature_table_surge_handles_a_window_without_background_edges():
+    from specad.experiments import _patched_feature_table
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(30)
+    edges = edges[edges["window_id"] != 7].reset_index(drop=True)
+    windows.loc[windows["window_id"] == 7, ["packets", "bytes", "n_nodes", "n_edges"]] = 0
+    windows.loc[windows["window_id"] == 7, ["entropy_src", "entropy_dst"]] = 0.0
+    clean = compute_feature_table(edges, windows)
+    surge_edges, surge_windows, _ = add_benign_surges(
+        edges, windows, SurgeConfig(n_clients=20, n_servers=2), [7, 12]
+    )
+    full = compute_feature_table(surge_edges, surge_windows)
+    patched = _patched_feature_table(clean, surge_edges, surge_windows, [7, 12], "log")
+    pd.testing.assert_frame_equal(patched[full.columns], full)
+    # заплатка справді замінила ознаки порожнього графа
+    assert patched.loc[patched["window_id"] == 7, "n_edges"].item() > 0
+    assert clean.loc[clean["window_id"] == 7, "n_edges"].item() == 0
+
+
+def test_patched_feature_table_does_not_touch_the_clean_table_on_surges_either():
+    from specad.experiments import _patched_feature_table
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    clean = compute_feature_table(edges, windows)
+    snapshot = clean.copy(deep=True)
+    surge_edges, surge_windows, _ = add_benign_surges(
+        edges, windows, SurgeConfig(n_clients=30, n_servers=2), [5]
+    )
+    _patched_feature_table(clean, surge_edges, surge_windows, [5], "log")
+    pd.testing.assert_frame_equal(clean, snapshot)
+
+
+def test_surge_day_recomputes_only_the_surge_windows(monkeypatch):
+    # прямий лічильник замість секундоміра: повний перерахунок дня для кожного значення сітки
+    # додав би len(windows) викликів на значення, а заплатка додає лише n_surges
+    import specad.pipeline as pipeline
+
+    calls = {"n": 0}
+    original = pipeline.window_features
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "window_features", counting)
+    edges, windows = background(100)
+    sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(50, 100, 150), victim=VICTIM,
+        n_positions=3, seeds=(0,), n_surges=5,
+    )
+    # чистий день (100) + на кожне з 3 значень сітки 5 вікон спалахів і 3 вікна атак = 124.
+    # Повний перерахунок дня зі спалахами додав би ще по 95 вікон на значення сітки (409)
+    assert calls["n"] <= len(windows) + 3 * 20, calls["n"]

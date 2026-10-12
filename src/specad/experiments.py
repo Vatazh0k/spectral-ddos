@@ -176,26 +176,30 @@ def _auc_attack_vs_surge(
     return float(roc_auc_score(attacked[pick].astype(int), scores[pick]))
 
 
-def _patched_block_table(
+def _patched_feature_table(
     clean: pd.DataFrame,
     edges: pd.DataFrame,
     windows: pd.DataFrame,
-    labels: np.ndarray,
     positions: Sequence[int],
     weight: str,
+    labels: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Таблиця ознак для дня з блоками, перераховуючи лише зачеплені вікна.
+    """Таблиця ознак дня, у якому змінено лише вікна з positions.
 
-    Той самий прийом, що й у feature_table_with_injection: блок зачіпає кілька вікон із
-    тисяч, а повний перерахунок дня коштує хвилини. Рівність повному перерахунку перевіряє
-    test_block_scenario_patched_table_matches_a_full_recompute — оптимізація, що змінює
-    числа експерименту, була б гіршою за повільний перебір.
+    Служить і блокам (S5), і доброякісним спалахам: тримати два майже однакові шляхи
+    означало б рано чи пізно розійтися в гарантії «результат збігається з повним
+    перерахунком», а саме ця гарантія захищає числа експерименту.
     """
     patch = compute_feature_table(
-        edges, windows, weight=weight, labels=labels, only_windows=sorted(set(int(p) for p in positions))
+        edges,
+        windows,
+        weight=weight,
+        labels=labels,
+        only_windows=sorted({int(p) for p in positions}),
     )
     table = clean.copy()
-    table["label"] = labels
+    if labels is not None:
+        table["label"] = labels
     table = table.set_index("window_id")
     patch = patch.set_index("window_id")
     table.loc[patch.index, patch.columns] = patch
@@ -321,7 +325,8 @@ def sensitivity_table(
 
     # оцінюваний день: ті самі вікна, але зі спалахами; калібрування вище їх не бачило.
     # Спалах залежить від N, тож день будується ліниво для кожного значення сітки й
-    # кешується між сценаріями, які ділять значення сітки.
+    # кешується між сценаріями, які ділять значення сітки. Ознаки такого дня беруться із
+    # чистої таблиці з перерахунком лише вікон спалахів (_patched_feature_table).
     surge_positions = choose_start_windows(windows, n_surges, 1, 7919) if n_surges else []
     ranked_nodes = busiest_nodes(edges) if n_surges else None
     no_surges = (
@@ -348,7 +353,9 @@ def sensitivity_table(
                 edges, windows, surge_cfg, surge_positions,
                 targets=ranked_nodes[: surge_cfg.n_servers],
             )
-            day_features = compute_feature_table(day_edges, day_windows, weight=weight)
+            day_features = _patched_feature_table(
+                clean, day_edges, day_windows, surge_positions, weight
+            )
             rates = {
                 name: _alarm_rate_on(day_features, spec, det, thr, day_mask)
                 for name, (spec, det, thr) in calibrated.items()
@@ -403,8 +410,9 @@ def sensitivity_table(
                         block_edges, block_windows, labels = add_coordinated_blocks(
                             surge_edges, surge_windows, block, positions
                         )
-                        features = _patched_block_table(
-                            evaluated_clean, block_edges, block_windows, labels, positions, weight
+                        features = _patched_feature_table(
+                            evaluated_clean, block_edges, block_windows, positions, weight,
+                            labels=labels,
                         )
                         victim_for_row = None  # у блоку немає однієї жертви
                     else:

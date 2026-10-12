@@ -197,6 +197,48 @@ def recall_curve(frame: pd.DataFrame, name: str, many: bool) -> Lines:
     ]
 
 
+RECALL_LEVELS = (("n_recall50", 0.5), ("n_recall90", 0.9))
+"""Рівні recall, за яких шукається емпіричний поріг, і назви колонок для них."""
+
+LEVEL_TOLERANCE = 1e-9
+"""Запас на похибку округлення: середнє 0.9 із (0.9, 1.0, 1.0, 0.7) у float дає 0.8999999999999999."""
+
+
+def empirical_threshold(frame: pd.DataFrame, level: float) -> float:
+    """Найменше N, за якого середній recall досягає level; NaN, якщо не досягає ніде.
+
+    Середнє беруть за всіма рядками з однаковим n_bots (тобто за seed-ами), тож frame мусить
+    містити лише один сценарій і один детектор. Recall, що складається з часток k / n, часто
+    лежить рівно на рівні, а середнє в float може опинитися на один ulp нижче нього, тому
+    порівняння має запас LEVEL_TOLERANCE: інакше поріг мовчки зсунувся б на крок сітки вправо.
+    """
+    curve = frame.groupby("n_bots", as_index=False)["recall"].mean().sort_values("n_bots")
+    reached = curve[curve["recall"] >= level - LEVEL_TOLERANCE]
+    return float(reached["n_bots"].iloc[0]) if len(reached) else float("nan")
+
+
+def empirical_thresholds(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """Колонки n_recall50 і n_recall90 для кожної пари (ключі умов, детектор).
+
+    Різні сценарії й інтенсивності не змішуються (ключі), різні детектори — теж: поріг
+    кожного з них свій.
+    """
+    group_keys = keys + ["detector"]
+    data = pd.concat(
+        [frame[group_keys], numeric(frame, ["n_bots", "recall"])], axis=1
+    ).dropna(subset=["n_bots", "recall"])
+    rows = []
+    for key, group in data.groupby(group_keys, dropna=False):
+        rows.append(
+            {
+                **dict(zip(group_keys, key)),
+                **{name: empirical_threshold(group, level) for name, level in RECALL_LEVELS},
+            }
+        )
+    columns = group_keys + [name for name, _ in RECALL_LEVELS]
+    return pd.DataFrame(rows, columns=columns)
+
+
 def n_star_table(frame: pd.DataFrame, name: str, many: bool) -> Lines:
     title = "Теоретичний поріг N*"
     heading = f"### {title}" + (f" — `{name}`" if many else "")
@@ -204,18 +246,45 @@ def n_star_table(frame: pd.DataFrame, name: str, many: bool) -> Lines:
         return [heading, "", *unavailable(title, name, ["n_star"])]
     keys = condition_keys(frame)
     values = [c for c in ("n_star", "k_effective", "victim_degree") if c in frame.columns]
+    lacking = absent(frame, ("n_bots", "detector", "recall"))
     # кожне різне поєднання окремим рядком: якби N* різнився в межах сценарію, «перше значення»
     # мовчки сховало б решту
-    star = frame[keys + values].drop_duplicates().sort_values(keys or values, ignore_index=True)
+    if lacking:
+        star = frame[keys + values].drop_duplicates().sort_values(keys or values, ignore_index=True)
+        caption = (
+            f"Джерело: `{name}`. N* — теоретична оцінка за умовою Т4 для медіанного фону; "
+            "емпірична крива виявлення — у таблиці вище. Прочерк означає, що величина не "
+            "визначена або не збережена (для S5 єдиної жертви немає)."
+        )
+        extra = missing_note(name, lacking, "емпіричні пороги n_recall50 і n_recall90 не обчислено")
+    else:
+        detector_keys = keys + ["detector"]
+        star = (
+            frame[detector_keys + values]
+            .drop_duplicates()
+            .merge(empirical_thresholds(frame, keys), how="left", on=detector_keys)
+            .sort_values(detector_keys, ignore_index=True)
+        )
+        caption = (
+            f"Джерело: `{name}`. N* — теоретична оцінка за умовою Т4 для медіанного фону й "
+            "спектрального детектора D1; для решти детекторів вона лише довідкова. "
+            "`n_recall50` і `n_recall90` — найменше N, за якого середній за seed-ами recall "
+            "досягає 0.5 і 0.9; точність порога обмежена кроком сітки N, а прочерк означає, що "
+            "рівень не досягнуто на жодному N сітки. Якщо N* лежить правіше за `n_recall50`, "
+            "умова виявлюваності консервативна, як і заявлено в розділі 4.6 специфікації; якщо "
+            "лівіше — заявлена консервативність не підтверджується, і це треба написати в тексті "
+            "роботи. Прочерк в інших стовпцях означає, що величина не визначена або не збережена "
+            "(для S5 єдиної жертви немає, тож N* не визначений)."
+        )
+        extra = []
     return [
         heading,
         "",
-        f"Джерело: `{name}`. N* — теоретична оцінка за умовою Т4 для медіанного фону; "
-        "емпірична крива виявлення — у таблиці вище. Прочерк означає, що величина не визначена "
-        "або не збережена (для S5 єдиної жертви немає).",
+        caption,
         "",
         markdown_table(star),
         "",
+        *extra,
         *missing_note(name, absent(frame, ("k_effective", "victim_degree")), "стовпці пропущено"),
     ]
 

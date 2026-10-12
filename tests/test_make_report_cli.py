@@ -278,3 +278,169 @@ def test_not_a_number_is_shown_as_a_dash_and_values_are_not_invented(tmp_path):
     text = out.read_text()
     assert "nan" not in text.lower()
     assert "—" in text
+
+
+def test_report_puts_the_empirical_threshold_next_to_n_star(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    rows = []
+    for n_bots, recall in ((10, 0.1), (20, 0.4), (40, 0.6), (80, 0.95)):
+        for seed in (0, 1):
+            rows.append(
+                {
+                    "scenario": "S2",
+                    "n_bots": n_bots,
+                    "seed": seed,
+                    "detector": "D1",
+                    "recall": recall,
+                    "n_star": 45.0,
+                    "k_effective": 3.3,
+                    "auc_attack_vs_surge": 0.9,
+                    "fpr_heldout": 0.01,
+                }
+            )
+    pd.DataFrame(rows).to_csv(metrics / "E1_w30.csv", index=False)
+    out = tmp_path / "chapter4.md"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--metrics-dir", str(metrics), "--out", str(out)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    assert "n_recall50" in text and "n_recall90" in text
+    # recall досягає 0.5 на N = 40 і 0.9 на N = 80
+    assert "40" in text and "80" in text
+
+
+def n_star_rows(text: str) -> dict[tuple[str, ...], dict[str, str]]:
+    """Рядки таблиці N* звіту: ключ — значення колонок до `n_star`, зокрема сценарій і детектор."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("### Теоретичний поріг N*"))
+    table = []
+    for line in lines[start + 1 :]:
+        if line.startswith("|"):
+            table.append([cell.strip() for cell in line.strip("|").split("|")])
+        elif table:
+            break
+    header, body = table[0], table[2:]
+    index = header.index("n_star")
+    return {tuple(row[:index]): dict(zip(header, row)) for row in body}
+
+
+def write_curves(path: Path, curves: dict[tuple[str, str], dict[int, list[float]]]) -> None:
+    """E1 із кривими recall: {(сценарій, детектор): {N: recall за seed-ами}}."""
+    rows = []
+    for (scenario, detector), curve in curves.items():
+        for n_bots, recalls in curve.items():
+            for seed, recall in enumerate(recalls):
+                rows.append(
+                    {
+                        "scenario": scenario,
+                        "n_bots": n_bots,
+                        "seed": seed,
+                        "detector": detector,
+                        "recall": recall,
+                        "n_star": 45.0 if scenario != "S5" else float("nan"),
+                        "k_effective": 3.3,
+                    }
+                )
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+
+def test_empirical_thresholds_are_the_smallest_n_that_reaches_the_level_per_scenario_and_detector(
+    tmp_path,
+):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    write_curves(
+        metrics / "E1_w30.csv",
+        {
+            # середнє за seed-ами: 0.1, 0.4, 0.6, 0.95 -> 0.5 на 40, 0.9 на 80
+            ("S2", "D1"): {10: [0.0, 0.2], 20: [0.4, 0.4], 40: [0.5, 0.7], 80: [1.0, 0.9]},
+            # той самий сценарій, інший детектор: пороги не змішуються з D1
+            ("S2", "B4"): {10: [0.0, 0.0], 20: [0.0, 0.1], 40: [0.2, 0.2], 80: [0.3, 0.3]},
+            # інший сценарій: 0.5 уже на найменшому N, 0.9 не досягається ніде
+            ("S1", "D1"): {10: [0.6, 0.6], 20: [0.8, 0.8], 40: [0.85, 0.85], 80: [0.8, 0.8]},
+        },
+    )
+    out = tmp_path / "chapter4.md"
+    proc = run_report(metrics, out)
+    assert proc.returncode == 0, proc.stderr
+    rows = n_star_rows(out.read_text())
+    assert set(rows) == {("S2", "D1"), ("S2", "B4"), ("S1", "D1")}
+    assert (rows["S2", "D1"]["n_recall50"], rows["S2", "D1"]["n_recall90"]) == ("40.000", "80.000")
+    # B4 не досягає жодного рівня: прочерк, а не 0 і не NaN
+    assert (rows["S2", "B4"]["n_recall50"], rows["S2", "B4"]["n_recall90"]) == ("—", "—")
+    assert (rows["S1", "D1"]["n_recall50"], rows["S1", "D1"]["n_recall90"]) == ("10.000", "—")
+
+
+def test_empirical_threshold_is_the_first_crossing_of_the_seed_averaged_curve(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    write_curves(
+        metrics / "E1_w30.csv",
+        {
+            # у seed 0 recall 1.0 вже на N = 20, але середнє за seed-ами (1.0 + 0.0) / 2 = 0.5:
+            # рівень досягнуто саме тут. Крива не монотонна: на 40 середнє падає до 0.3,
+            # на 80 — знову 0.95, але поріг — перший перетин, а не останній
+            ("S2", "D1"): {10: [0.0, 0.0], 20: [1.0, 0.0], 40: [0.3, 0.3], 80: [1.0, 0.9]},
+        },
+    )
+    out = tmp_path / "chapter4.md"
+    assert run_report(metrics, out).returncode == 0
+    row = n_star_rows(out.read_text())["S2", "D1"]
+    assert (row["n_recall50"], row["n_recall90"]) == ("20.000", "80.000")
+
+
+def test_a_curve_exactly_on_the_level_counts_as_reaching_it_despite_float_rounding(tmp_path):
+    # середнє (0.9, 1.0, 1.0, 0.7) дорівнює 0.9, а в float виходить 0.8999999999999999;
+    # так само (4/12, 8/12, 8/12, 4/12) дає 0.49999999999999994 замість 0.5
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    write_curves(
+        metrics / "E1_w30.csv",
+        {
+            ("S2", "D1"): {
+                10: [4 / 12, 8 / 12, 8 / 12, 4 / 12],
+                20: [0.9, 1.0, 1.0, 0.7],
+                40: [1.0, 1.0, 1.0, 1.0],
+            },
+        },
+    )
+    assert pd.Series([0.9, 1.0, 1.0, 0.7]).mean() < 0.9  # умова тесту: float справді підводить
+    out = tmp_path / "chapter4.md"
+    assert run_report(metrics, out).returncode == 0
+    row = n_star_rows(out.read_text())["S2", "D1"]
+    assert (row["n_recall50"], row["n_recall90"]) == ("10.000", "20.000")
+
+
+def test_block_scenario_gets_empirical_thresholds_without_a_theoretical_one(tmp_path):
+    # у S5 N* не визначений (немає єдиної жертви), але емпіричний поріг за стороною блоку є
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    write_curves(
+        metrics / "E1_w30.csv",
+        {("S5", "D1"): {6: [0.0, 0.0], 12: [0.5, 0.5], 24: [1.0, 1.0]}},
+    )
+    out = tmp_path / "chapter4.md"
+    assert run_report(metrics, out).returncode == 0
+    row = n_star_rows(out.read_text())["S5", "D1"]
+    assert row["n_star"] == "—"
+    assert (row["n_recall50"], row["n_recall90"]) == ("12.000", "24.000")
+
+
+def test_n_star_table_without_recall_says_why_the_thresholds_are_missing(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    pd.DataFrame(
+        {"scenario": ["S2", "S2"], "n_bots": [10, 100], "detector": ["D1", "D1"],
+         "n_star": [45.0, 45.0], "k_effective": [3.3, 3.3]}
+    ).to_csv(metrics / "E1_w30.csv", index=False)
+    out = tmp_path / "chapter4.md"
+    proc = run_report(metrics, out)
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    assert "45.000" in text  # N* лишається
+    section = text[text.index("### Теоретичний поріг N*") :]
+    assert "`recall`" in section and "не обчислено" in section
