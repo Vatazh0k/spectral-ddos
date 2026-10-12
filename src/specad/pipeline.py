@@ -13,7 +13,16 @@ import numpy as np
 import pandas as pd
 
 from .features import window_features
-from .injection import InjectionConfig, _attack_frame, bot_ips, packets_per_bot, position_seed
+from .injection import (
+    InjectionConfig,
+    SurgeConfig,
+    _attack_frame,
+    bot_ips,
+    packets_per_bot,
+    position_seed,
+    surge_addresses,
+    surge_frame,
+)
 
 FEATURE_DTYPES = {
     "window_id": "int32",
@@ -89,26 +98,86 @@ def apply_attacks(
             if wid not in ts_by_window:
                 raise ValueError(f"вікна {wid} немає в таблиці вікон")
             frames.append(_attack_frame(cfg_i, wid, ts_by_window[wid], per_bot, bots))
-            row = out_windows.index[id_to_row[wid]]  # не позиція, а мітка індексу
-            out_windows.loc[row, "packets"] += cfg_i.n_bots * per_bot
-            out_windows.loc[row, "bytes"] += cfg_i.n_bots * per_bot * cfg_i.bytes_per_packet
-            out_windows.loc[row, "entropy_src"] = np.nan
-            out_windows.loc[row, "entropy_dst"] = np.nan
+            _add_window_traffic(
+                out_windows,
+                id_to_row[wid],
+                cfg_i.n_bots * per_bot,
+                cfg_i.n_bots * per_bot * cfg_i.bytes_per_packet,
+            )
             labels[id_to_row[wid]] = 1
 
+    out_edges = _assemble_day(frames, windows, out_windows, np.flatnonzero(labels))
+    return out_edges, out_windows, labels
+
+
+def _add_window_traffic(out_windows: pd.DataFrame, row_index: int, packets: int, n_bytes: int) -> None:
+    """Підсумки вікна після доданого трафіку: пакети, байти й NaN в ентропіях.
+
+    Спільний крок для атак і доброякісних спалахів. Ентропії за адресами джерела й отримувача
+    неможливо відтворити з агрегатів ребер, тож після будь-якої інжекції вони невідомі.
+    """
+    row = out_windows.index[row_index]  # не позиція, а мітка індексу
+    out_windows.loc[row, "packets"] += packets
+    out_windows.loc[row, "bytes"] += n_bytes
+    out_windows.loc[row, "entropy_src"] = np.nan
+    out_windows.loc[row, "entropy_dst"] = np.nan
+
+
+def _assemble_day(
+    frames: list[pd.DataFrame],
+    windows: pd.DataFrame,
+    out_windows: pd.DataFrame,
+    touched_rows: np.ndarray,
+) -> pd.DataFrame:
+    """Склеює ребра дня й перераховує n_nodes та n_edges зачеплених вікон.
+
+    Лічильники беруться з ребер, а не збільшуються на кількість доданих джерел: жертва могла
+    й не бути вершиною цього вікна, і тоді приріст інший. Спільний крок для атак і спалахів.
+    """
     out_edges = pd.concat(frames, ignore_index=True).sort_values(
         ["window_id", "ip_a", "ip_b"], ignore_index=True
     )
-    # n_nodes і n_edges перераховуємо з ребер, а не збільшуємо на n_bots: жертва могла й не
-    # бути вершиною цього вікна, і тоді приріст інший
-    touched = sorted({int(w) for w in np.flatnonzero(labels)})
-    for row_index in touched:
+    for row_index in sorted({int(i) for i in touched_rows}):
         wid = int(windows["window_id"].iloc[row_index])
         part = out_edges[out_edges["window_id"] == wid]
         row = out_windows.index[row_index]
         out_windows.loc[row, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
         out_windows.loc[row, "n_edges"] = len(part)
-    return out_edges, out_windows, labels
+    return out_edges
+
+
+def add_benign_surges(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: SurgeConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Доброякісні спалахи у вказаних вікнах: ребра, оновлені підсумки й маска вікон.
+
+    Мітки атак не ставляться: спалах — це нормальний трафік. Маска потрібна, щоб
+    порахувати частку хибних тривог саме на цих вікнах — це і є вирішальне порівняння
+    спектральних ознак із лічильниками обсягу.
+    """
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    out_windows = windows.copy()
+    surge_mask = np.zeros(len(windows), dtype=bool)
+    frames = [edges]
+    for i, start in enumerate(positions):
+        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+        wid = int(start)
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
+        clients, servers = surge_addresses(cfg_i, exclude)
+        exclude |= set(int(ip) for ip in clients) | set(int(ip) for ip in servers)
+        frames.append(surge_frame(cfg_i, wid, ts_by_window[wid], clients, servers))
+        added = cfg_i.n_clients * cfg_i.packets_per_client
+        _add_window_traffic(out_windows, id_to_row[wid], added, added * cfg_i.bytes_per_packet)
+        surge_mask[id_to_row[wid]] = True
+
+    out_edges = _assemble_day(frames, windows, out_windows, np.flatnonzero(surge_mask))
+    return out_edges, out_windows, surge_mask
 
 
 def compute_feature_table(

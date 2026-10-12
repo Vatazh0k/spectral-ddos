@@ -82,6 +82,43 @@ def plot_e1(table: pd.DataFrame, path: Path) -> None:
     plt.close(fig)
 
 
+def plot_tradeoff(table: pd.DataFrame, path: Path) -> None:
+    """Recall на атаках проти частки хибних тривог на доброякісних спалахах.
+
+    Це і є вирішальне порівняння: лічильники обсягу й степеня реагують і на атаку, і на
+    наплив клієнтів, а спектральні ознаки мусять відрізняти концентрацію від обсягу. Точка
+    ближче до лівого верхнього кута краща. Панель на кожну пару (сценарій, інтенсивність):
+    recall різних сценаріїв при однаковому N не можна усереднювати, бо це різні експерименти.
+    """
+    if "surge_alarm_rate" not in table.columns or table["surge_alarm_rate"].isna().all():
+        return
+    conditions = sorted(table.groupby(["scenario", "volume_ratio"]).groups)
+    columns = min(len(conditions), 3) or 1
+    rows = (len(conditions) + columns - 1) // columns
+    fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 5 * rows), squeeze=False)
+    flat = [ax for row in axes for ax in row]
+    for ax, (scenario, ratio) in zip(flat, conditions):
+        part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+        for detector in sorted(part["detector"].unique()):
+            sub = part[part["detector"] == detector]
+            stats = sub.groupby("n_bots")[["recall", "surge_alarm_rate"]].mean().sort_index()
+            ax.plot(stats["surge_alarm_rate"], stats["recall"], marker="o", label=detector)
+            for n_bots, row in stats.iterrows():
+                ax.annotate(f"N={n_bots}", (row["surge_alarm_rate"], row["recall"]), fontsize=7)
+        ax.set_xlabel("хибні тривоги на доброякісних спалахах")
+        ax.set_ylabel("recall на атаках")
+        ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+        ax.set_xlim(-0.05, 1.05)
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    for ax in flat[len(conditions):]:
+        ax.set_axis_off()
+    fig.suptitle("Концентрація проти обсягу")
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def plot_bars(table: pd.DataFrame, path: Path, *, column: str, title: str) -> None:
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.bar(table["detector"], table[column])
@@ -147,6 +184,13 @@ def main() -> None:
         default="",
         help="перелік інтенсивностей у частках медіани вікна; порожньо — типова для сценарію",
     )
+    ap.add_argument(
+        "--surges",
+        type=int,
+        default=0,
+        help="скільком вікнам додати доброякісний спалах (flash crowd) для порівняння "
+        "спектральних ознак із лічильниками обсягу",
+    )
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--fpr-target", type=float, default=0.01)
     ap.add_argument(
@@ -190,6 +234,7 @@ def main() -> None:
             n_positions=args.positions,
             weight=args.weight,
             fpr_target=args.fpr_target,
+            n_surges=args.surges,
         )
         draw = plot_e1
 
@@ -224,6 +269,7 @@ def main() -> None:
                 n_positions=args.positions,
                 weight=weight,
                 fpr_target=args.fpr_target,
+                n_surges=args.surges,
             )
             part["ablation"] = f"weight={weight}"
             parts.append(part)
@@ -243,6 +289,7 @@ def main() -> None:
             weight=args.weight,
             fpr_target=args.fpr_target,
             specs=tuple(leave_one_out_specs(DETECTOR_SPECS[0])),
+            n_surges=args.surges,
         )
         loo["ablation"] = "leave-one-out"
         parts.append(loo)
@@ -256,6 +303,8 @@ def main() -> None:
     table["dt_label"] = args.dt_label
     table.to_csv(csv_path, index=False)
     draw(table, pdf_path)
+    if args.experiment == "E1":
+        plot_tradeoff(table, figures_dir / f"E1{suffix}_tradeoff.pdf")
     print(f"готово: {csv_path}, {pdf_path}")
 
 

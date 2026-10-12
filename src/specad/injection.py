@@ -121,6 +121,75 @@ def _attack_frame(
     )
 
 
+SURGE_CLIENT_NET = ip_to_int("172.16.0.0")
+SURGE_CLIENT_SIZE = 1 << 16
+"""Адреси доброякісних клієнтів: 172.16.0.0/16, окремо від діапазону ботів."""
+
+
+@dataclass(frozen=True)
+class SurgeConfig:
+    """Доброякісний спалах трафіку: багато клієнтів до багатьох серверів, без хаба."""
+
+    n_clients: int
+    n_servers: int
+    packets_per_client: int = 3
+    bytes_per_packet: int = 500
+    seed: int = 0
+
+
+def surge_frame(
+    cfg: SurgeConfig, wid: int, win_start_ts: float, clients: np.ndarray, servers: np.ndarray
+) -> pd.DataFrame:
+    """Ребра спалаху: кожен клієнт до одного з серверів, по колу.
+
+    Розподіл по серверах рівномірний, тому жодна вершина не стає хабом: спалах додає
+    стільки ж вершин і ребер, як атака тієї самої сили, але без концентрації. Саме цю
+    різницю й мусять розрізняти спектральні ознаки, на відміну від лічильників обсягу.
+    """
+    targets = servers[np.arange(len(clients)) % len(servers)]
+    a = np.minimum(clients, targets).astype(np.uint32)
+    b = np.maximum(clients, targets).astype(np.uint32)
+    return pd.DataFrame(
+        {
+            "window_id": np.full(len(clients), wid, dtype=np.int32),
+            "win_start_ts": np.full(len(clients), win_start_ts, dtype=np.float64),
+            "ip_a": a,
+            "ip_b": b,
+            "packets": np.full(len(clients), cfg.packets_per_client, dtype=np.int32),
+            "bytes": np.full(
+                len(clients), cfg.packets_per_client * cfg.bytes_per_packet, dtype=np.int64
+            ),
+        }
+    )
+
+
+def surge_addresses(cfg: SurgeConfig, exclude: set[int]) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси клієнтів спалаху й серверів, на які він розподіляється."""
+    needed = cfg.n_clients + cfg.n_servers
+    in_range = sum(1 for ip in exclude if SURGE_CLIENT_NET <= ip < SURGE_CLIENT_NET + SURGE_CLIENT_SIZE)
+    if needed > SURGE_CLIENT_SIZE - in_range:
+        raise ValueError(
+            f"потрібно {needed} адрес спалаху, а діапазон 172.16.0.0/16 дає лише "
+            f"{SURGE_CLIENT_SIZE - in_range} вільних"
+        )
+    rng = np.random.default_rng(cfg.seed)
+    picked: list[int] = []
+    seen: set[int] = set()
+    while len(picked) < needed:
+        batch = SURGE_CLIENT_NET + rng.integers(
+            0, SURGE_CLIENT_SIZE, size=max(needed - len(picked), 16)
+        )
+        for ip in batch.tolist():
+            if ip in seen or ip in exclude:
+                continue
+            seen.add(ip)
+            picked.append(ip)
+            if len(picked) == needed:
+                break
+    addresses = np.array(picked, dtype=np.uint32)
+    return addresses[: cfg.n_clients], addresses[cfg.n_clients :]
+
+
 def inject(
     edges: pd.DataFrame,
     windows: pd.DataFrame,

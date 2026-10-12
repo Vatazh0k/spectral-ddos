@@ -29,8 +29,8 @@ from .detectors import (
 )
 from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
-from .injection import choose_start_windows, config_for
-from .pipeline import compute_feature_table, feature_table_with_injection
+from .injection import SurgeConfig, choose_start_windows, config_for
+from .pipeline import add_benign_surges, compute_feature_table, feature_table_with_injection
 
 
 @dataclass(frozen=True)
@@ -132,6 +132,19 @@ def evaluate_on(
     return out
 
 
+def _alarm_rate_on(
+    features: pd.DataFrame, spec: DetectorSpec, detector, threshold: float, mask: np.ndarray
+) -> float:
+    """Частка тривог на вікнах маски; NaN, якщо маска порожня.
+
+    Оцінки рахуються на всьому ряді (EWMA причинне), і лише потім беруться вікна маски.
+    """
+    if not mask.any():
+        return float("nan")
+    scores = detector.score(_finite_matrix(features, spec))
+    return float(alarms(scores[mask], threshold).mean())
+
+
 def detectability_threshold(
     normal_lambda1: np.ndarray, victim_degree: float, k: float = 3.0
 ) -> float:
@@ -167,6 +180,8 @@ def sensitivity_table(
     seeds: Sequence[int] = (0, 1, 2),
     volume_ratios: Sequence[float | None] = (None,),
     specs: Sequence[DetectorSpec] = DETECTOR_SPECS,
+    n_surges: int = 0,
+    surge_clients: int = 0,
 ) -> pd.DataFrame:
     """E1: recall залежно від сценарію, кількості джерел, інтенсивності та детектора.
 
@@ -184,6 +199,19 @@ def sensitivity_table(
     дає required_raw_z з рекурсії EWMA; μ̂ і σ̂ для N* беруться з навчальної частини, на якій
     детектор і навчався. Без повного спектрального набору (leave-one-out у E3) обидві
     колонки — NaN: теоретичний поріг для урізаного набору не визначений.
+
+    n_surges додає до оцінюваного дня доброякісні спалахи (flash crowd) з міткою 0, а
+    surge_alarm_rate — це частка тривог детектора саме на цих вікнах. Лічильники обсягу
+    реагують і на атаку, і на наплив клієнтів, а спектральні ознаки мусять відрізняти
+    концентрацію від обсягу; без цього контролю порівняння з лічильниками нічого не доводить.
+    surge_clients = 0 означає «стільки клієнтів, скільки джерел у найбільшій атаці сітки».
+    Калібрування лишається на чистому дні без спалахів: інакше детектор навчився б вважати
+    наплив клієнтів типовим тлом, і експеримент втратив би сенс.
+
+    Частку хибних тривог на спалахах рахують на добі зі спалахами, але без атак. EWMA
+    переносить сплеск атаки на кілька наступних вікон, тож на добі з атаками спалах одразу
+    після атаки здавався б хибною тривогою спалаху, а сила атаки впливала б на «хибні»
+    тривоги; через це число не залежить ні від сценарію, ні від N, ні від seed-а.
     """
     clean = compute_feature_table(edges, windows, weight=weight)
     calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
@@ -193,6 +221,23 @@ def sensitivity_table(
     for name, (spec, det, thr) in calibrated.items():
         scores = det.score(clean[list(spec.columns)].to_numpy(dtype=np.float64))
         heldout_fpr[name] = float(alarms(scores[held_out], thr).mean())
+
+    # оцінюваний день: ті самі вікна, але зі спалахами; калібрування вище їх не бачило
+    surge_mask = np.zeros(len(windows), dtype=bool)
+    surge_edges, surge_windows = edges, windows
+    evaluated_clean = clean
+    if n_surges:
+        n_clients = surge_clients or max(int(x) for x in n_bots_grid)
+        surge_cfg = SurgeConfig(n_clients=n_clients, n_servers=max(2, n_clients // 10))
+        surge_positions = choose_start_windows(windows, n_surges, 1, 7919)
+        surge_edges, surge_windows, surge_mask = add_benign_surges(
+            edges, windows, surge_cfg, surge_positions
+        )
+        evaluated_clean = compute_feature_table(surge_edges, surge_windows, weight=weight)
+    surge_alarm_rate = {
+        name: _alarm_rate_on(evaluated_clean, spec, det, thr, surge_mask)
+        for name, (spec, det, thr) in calibrated.items()
+    }
 
     victim_degree = float(
         ((edges["ip_a"] == victim) | (edges["ip_b"] == victim))
@@ -243,7 +288,7 @@ def sensitivity_table(
                         n_star = float("nan")
                     positions = choose_start_windows(windows, n_positions, cfg.duration, int(seed))
                     features = feature_table_with_injection(
-                        clean, edges, windows, cfg, positions, weight=weight
+                        evaluated_clean, surge_edges, surge_windows, cfg, positions, weight=weight
                     )
                     for name, (spec, det, thr) in calibrated.items():
                         metrics = evaluate_on(features, spec, det, thr, victim=victim)
@@ -257,6 +302,8 @@ def sensitivity_table(
                                 "n_star": n_star,
                                 "k_effective": k_effective,
                                 "fpr_heldout": heldout_fpr[name],
+                                "surge_windows": int(surge_mask.sum()),
+                                "surge_alarm_rate": surge_alarm_rate[name],
                                 **metrics,
                             }
                         )

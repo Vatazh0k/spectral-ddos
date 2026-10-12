@@ -254,3 +254,67 @@ def test_plot_e1_legend_shows_the_actual_held_out_fpr(tmp_path, monkeypatch):
     labels = [text.get_text() for text in figures[0].axes[0].get_legend().get_texts()]
     assert "D1 (FPR 1.2%)" in labels
     assert "B1 (FPR 5.0%)" in labels
+
+
+def test_e1_reports_benign_surge_false_alarms(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S2", "--n-bots-grid", "50",
+        "--positions", "3", "--seeds", "0", "--surges", "4", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    assert table["surge_windows"].unique().tolist() == [4]
+    assert (tmp_path / "figures" / "E1_w30.pdf").exists()
+    assert (tmp_path / "figures" / "E1_w30_tradeoff.pdf").exists()
+
+
+def tradeoff_rows():
+    # у S1 усе виявляється, у S2 майже нічого: усереднення сценаріїв дало б безглузді 0.6
+    return [
+        {
+            "scenario": scenario, "volume_ratio": ratio, "detector": detector, "n_bots": n,
+            "seed": 0, "recall": recall, "surge_alarm_rate": alarm_rate, "surge_windows": 4,
+        }
+        for scenario, ratio, recall in (("S1", 1.0, 1.0), ("S2", 0.2, 0.2))
+        for detector, alarm_rate in (("D1", 0.0), ("B1", 0.75))
+        for n in (10, 100)
+    ]
+
+
+def test_plot_tradeoff_keeps_scenarios_apart(tmp_path, monkeypatch):
+    module = load_script_module()
+    figures = []
+    real_subplots = module.plt.subplots
+
+    def recording_subplots(*args, **kwargs):
+        fig, axes = real_subplots(*args, **kwargs)
+        figures.append(fig)
+        return fig, axes
+
+    monkeypatch.setattr(module.plt, "subplots", recording_subplots)
+    path = tmp_path / "tradeoff.pdf"
+    module.plot_tradeoff(pd.DataFrame(tradeoff_rows()), path)
+    assert path.exists()
+    visible = [ax for ax in figures[0].axes if ax.axison]
+    assert [ax.get_title() for ax in visible] == ["S1, інтенсивність ×1", "S2, інтенсивність ×0.2"]
+    assert len(figures[0].axes) == 2  # жодної порожньої панелі
+    for ax, expected_recall in zip(visible, (1.0, 0.2)):
+        for line in ax.get_lines():
+            assert set(line.get_ydata()) == {expected_recall}
+        assert {line.get_label() for line in ax.get_lines()} == {"D1", "B1"}
+
+
+def test_plot_tradeoff_is_skipped_without_surge_data(tmp_path):
+    module = load_script_module()
+    rows = pd.DataFrame(tradeoff_rows())
+    # без спалахів хибні тривоги на них не визначені, і рисунок нічого б не показував
+    module.plot_tradeoff(rows.assign(surge_alarm_rate=float("nan")), tmp_path / "nan.pdf")
+    module.plot_tradeoff(rows.drop(columns=["surge_alarm_rate"]), tmp_path / "missing.pdf")
+    assert not (tmp_path / "nan.pdf").exists() and not (tmp_path / "missing.pdf").exists()

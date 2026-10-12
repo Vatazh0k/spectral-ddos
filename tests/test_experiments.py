@@ -354,3 +354,82 @@ def test_localization_mask_requires_an_alarm():
     missed = evaluate_on(attacked, spec, det, float("inf"), victim=VICTIM)
     assert missed["localized_windows"] == 0
     assert np.isnan(missed["top1_accuracy"])
+
+
+def test_sensitivity_table_reports_false_alarms_on_benign_surges():
+    edges, windows = background(80)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(100,), victim=VICTIM,
+        n_positions=4, seeds=(0,), n_surges=6,
+    )
+    assert "surge_alarm_rate" in table.columns
+    assert (table["surge_alarm_rate"] >= 0.0).all() and (table["surge_alarm_rate"] <= 1.0).all()
+    # спалахи не повинні потрапляти в розмітку атак
+    assert "surge_windows" in table.columns and table["surge_windows"].iloc[0] == 6
+
+
+def noisy_day(n_windows: int = 150, seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Фон зі змінним числом ребер і різними хабами: константний фон дає MAD = 0 і порогів 0."""
+    rng = np.random.default_rng(seed)
+    clients = np.array([ip_to_int(f"10.1.0.{i + 1}") for i in range(60)], dtype=np.int64)
+    servers = np.array([VICTIM] + [ip_to_int(f"192.168.10.{k}") for k in range(60, 65)], dtype=np.int64)
+    frames, summary = [], []
+    for wid in range(n_windows):
+        n_flows = int(rng.integers(30, 70))
+        c = rng.choice(clients, size=n_flows)
+        sv = rng.choice(servers, size=n_flows, p=[0.4, 0.2, 0.15, 0.1, 0.1, 0.05])
+        frame = pd.DataFrame({"ip_a": np.minimum(c, sv), "ip_b": np.maximum(c, sv)})
+        frame = frame.groupby(["ip_a", "ip_b"], as_index=False).size()
+        frame["packets"] = frame["size"] * 5
+        frame["window_id"], frame["win_start_ts"], frame["bytes"] = wid, 1000.0 + 30.0 * wid, frame["packets"] * 600
+        frames.append(frame[["window_id", "win_start_ts", "ip_a", "ip_b", "packets", "bytes"]])
+        summary.append((wid, 1000.0 + 30.0 * wid, int(frame["packets"].sum()), len(frame)))
+    edges = pd.concat(frames, ignore_index=True).astype(
+        {"window_id": "int32", "ip_a": "uint32", "ip_b": "uint32", "packets": "int32", "bytes": "int64"}
+    )
+    windows = pd.DataFrame(summary, columns=["window_id", "win_start_ts", "packets", "n_edges"])
+    windows["bytes"] = windows["packets"].astype("int64") * 600
+    windows["n_nodes"] = windows["n_edges"]
+    windows["entropy_src"], windows["entropy_dst"] = 5.0, 5.0
+    windows["late_packets"] = 0
+    return edges, windows.astype({"window_id": "int32", "packets": "int64", "n_nodes": "int32", "n_edges": "int32"})
+
+
+def test_surge_false_alarms_are_measured_on_the_day_without_attacks():
+    # EWMA переносить сплеск атаки на кілька наступних вікон; якби частку хибних тривог брали
+    # з доби з атаками, вікно спалаху одразу після атаки рахувалося б хибною тривогою спалаху
+    from specad.detectors import alarms
+    from specad.injection import SurgeConfig, choose_start_windows
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = noisy_day()
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(150,), victim=VICTIM,
+        n_positions=30, seeds=(0, 1), n_surges=40,
+    )
+    # частка не залежить від seed-а, тобто від того, куди потрапили атаки
+    assert (table.groupby("detector")["surge_alarm_rate"].nunique() == 1).all()
+
+    clean = compute_feature_table(edges, windows)
+    surged_edges, surged_windows, mask = add_benign_surges(
+        edges, windows, SurgeConfig(n_clients=150, n_servers=15), choose_start_windows(windows, 40, 1, 7919)
+    )
+    surged = compute_feature_table(surged_edges, surged_windows)
+    for spec in DETECTOR_SPECS:
+        det, thr = calibrate(clean, spec)
+        scores = det.score(surged[list(spec.columns)].to_numpy(dtype=np.float64))
+        got = table.loc[table["detector"] == spec.name, "surge_alarm_rate"].iloc[0]
+        assert got == pytest.approx(alarms(scores[mask], thr).mean())
+
+
+def test_surges_do_not_enter_the_calibration():
+    # поріг калібрується на чистому дні: спалахи в оцінюваному дні його не зсувають
+    edges, windows = background(80)
+    kwargs = dict(
+        scenarios=("S2",), n_bots_grid=(100,), victim=VICTIM, n_positions=4, seeds=(0,)
+    )
+    plain = sensitivity_table(edges, windows, **kwargs)
+    surged = sensitivity_table(edges, windows, n_surges=6, **kwargs)
+    assert plain["threshold"].tolist() == surged["threshold"].tolist()
+    assert plain["fpr_heldout"].tolist() == surged["fpr_heldout"].tolist()
+    assert plain["surge_alarm_rate"].isna().all() and plain["surge_windows"].eq(0).all()

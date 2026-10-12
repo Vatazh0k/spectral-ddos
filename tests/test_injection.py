@@ -247,3 +247,52 @@ def test_inject_many_equals_calling_inject_per_position():
     pd.testing.assert_frame_equal(many_edges, step_edges)
     pd.testing.assert_frame_equal(many_windows, step_windows)
     assert labels.sum() == 2
+
+
+def test_surge_adds_many_nodes_without_concentrating_them():
+    # доброякісний спалах мусить додавати обсяг і вершини, але не хаб: саме цим він
+    # відрізняється від атаки, і саме це має розрізняти спектр
+    from specad.injection import SurgeConfig, surge_frame
+    from specad.features import window_features
+
+    cfg = SurgeConfig(n_clients=300, n_servers=30, packets_per_client=4)
+    clients = np.array([ip_to_int(f"172.16.{i // 256}.{i % 256}") for i in range(300)], dtype=np.uint32)
+    servers = np.array([ip_to_int(f"10.1.0.{i + 1}") for i in range(30)], dtype=np.uint32)
+    frame = surge_frame(cfg, wid=0, win_start_ts=1000.0, clients=clients, servers=servers)
+    assert len(frame) == 300
+    assert (frame["ip_a"] < frame["ip_b"]).all()
+
+    surge = window_features(frame)
+    star = window_features(
+        pd.DataFrame(
+            {
+                "ip_a": np.minimum(clients, np.uint32(VICTIM)),
+                "ip_b": np.maximum(clients, np.uint32(VICTIM)),
+                "packets": np.full(300, 4, dtype=np.int32),
+            }
+        )
+    )
+    # однакова кількість ребер, різна концентрація
+    assert surge["n_edges"] == star["n_edges"] == 300
+    assert surge["max_degree"] < 0.2 * star["max_degree"]
+    assert surge["lambda1_bin"] < 0.4 * star["lambda1_bin"]
+    assert surge["ipr_v1"] < 0.5 * star["ipr_v1"]
+
+
+def test_surge_addresses_are_distinct_reproducible_and_refuse_overflow():
+    from specad.injection import SURGE_CLIENT_NET, SURGE_CLIENT_SIZE, SurgeConfig, surge_addresses
+
+    cfg = SurgeConfig(n_clients=200, n_servers=20, seed=3)
+    clients, servers = surge_addresses(cfg, exclude=set())
+    again = surge_addresses(cfg, exclude=set())
+    assert len(set(clients.tolist()) | set(servers.tolist())) == 220
+    assert np.array_equal(clients, again[0]) and np.array_equal(servers, again[1])
+    low, high = SURGE_CLIENT_NET, SURGE_CLIENT_NET + SURGE_CLIENT_SIZE
+    assert all(low <= int(ip) < high for ip in (*clients, *servers))
+    # зайняті адреси не повторюються
+    taken = set(clients.tolist()[:50])
+    other, _ = surge_addresses(cfg, exclude=taken)
+    assert not taken & set(other.tolist())
+    # діапазон скінченний: запит понад нього мусить дати помилку, а не нескінченний цикл
+    with pytest.raises(ValueError, match="діапазон"):
+        surge_addresses(SurgeConfig(n_clients=SURGE_CLIENT_SIZE, n_servers=1), exclude=set())

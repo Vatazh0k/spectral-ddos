@@ -271,3 +271,53 @@ def test_realized_packets_per_bot_is_recorded(tmp_path):
     table = pd.read_parquet(out_path)
     # 500 ботів при медіані 300 пакетів: бюджет обсягу менший за межу «один пакет на бота»
     assert table["packets_per_bot"].iloc[0] == 1
+
+
+def test_benign_surges_are_added_without_labels():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    cfg = SurgeConfig(n_clients=100, n_servers=10, packets_per_client=3)
+    out_edges, out_windows, surge_mask = add_benign_surges(edges, windows, cfg, positions=[4, 11])
+    assert surge_mask.sum() == 2 and surge_mask.dtype == np.bool_
+    assert out_windows.loc[4, "packets"] > windows.loc[4, "packets"]
+    assert out_windows.loc[5, "packets"] == windows.loc[5, "packets"]
+    # спалах не є атакою: мітки лишаються нульовими
+    table = compute_feature_table(out_edges, out_windows)
+    assert table["label"].sum() == 0
+    assert table.loc[4, "n_edges"] > table.loc[5, "n_edges"]
+
+
+def test_benign_surge_window_summary_matches_the_edges():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    cfg = SurgeConfig(n_clients=100, n_servers=10, packets_per_client=3, bytes_per_packet=400)
+    out_edges, out_windows, mask = add_benign_surges(edges, windows, cfg, positions=[7])
+    part = out_edges[out_edges["window_id"] == 7]
+    # підсумки вікна описують той самий граф, що бачать ознаки, а не лічильник доданого
+    assert out_windows.loc[7, "n_edges"] == len(part) == 3 + 100
+    assert out_windows.loc[7, "n_nodes"] == len(set(part["ip_a"]) | set(part["ip_b"])) == 4 + 110
+    assert out_windows.loc[7, "packets"] == 300 + 100 * 3
+    assert out_windows.loc[7, "bytes"] == 180000 + 100 * 3 * 400
+    # ентропії за адресами джерела й отримувача з агрегатів ребер не відновлюються
+    assert np.isnan(out_windows.loc[7, "entropy_src"]) and np.isnan(out_windows.loc[7, "entropy_dst"])
+    # решта вікон не зачеплена
+    assert not np.isnan(out_windows.loc[6, "entropy_src"])
+    assert mask.nonzero()[0].tolist() == [7]
+    # ребра незачеплених вікон лишаються тими самими
+    pd.testing.assert_frame_equal(
+        out_edges[out_edges["window_id"] != 7].reset_index(drop=True),
+        edges[edges["window_id"] != 7].reset_index(drop=True),
+    )
+
+
+def test_benign_surge_refuses_an_unknown_window():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(10)
+    with pytest.raises(ValueError, match="вікна 99"):
+        add_benign_surges(edges, windows, SurgeConfig(n_clients=10, n_servers=2), positions=[99])
