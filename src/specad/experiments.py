@@ -33,6 +33,7 @@ from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
 from .injection import BlockConfig, SurgeConfig, choose_start_windows, config_for
 from .pipeline import (
+    FEATURE_DTYPES,
     add_benign_surges,
     add_coordinated_blocks,
     compute_feature_table,
@@ -173,6 +174,34 @@ def _auc_attack_vs_surge(
     scores = detector.score(_finite_matrix(features, spec))
     pick = attacked | surge
     return float(roc_auc_score(attacked[pick].astype(int), scores[pick]))
+
+
+def _patched_block_table(
+    clean: pd.DataFrame,
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    labels: np.ndarray,
+    positions: Sequence[int],
+    weight: str,
+) -> pd.DataFrame:
+    """Таблиця ознак для дня з блоками, перераховуючи лише зачеплені вікна.
+
+    Той самий прийом, що й у feature_table_with_injection: блок зачіпає кілька вікон із
+    тисяч, а повний перерахунок дня коштує хвилини. Рівність повному перерахунку перевіряє
+    test_block_scenario_patched_table_matches_a_full_recompute — оптимізація, що змінює
+    числа експерименту, була б гіршою за повільний перебір.
+    """
+    patch = compute_feature_table(
+        edges, windows, weight=weight, labels=labels, only_windows=sorted(set(int(p) for p in positions))
+    )
+    table = clean.copy()
+    table["label"] = labels
+    table = table.set_index("window_id")
+    patch = patch.set_index("window_id")
+    table.loc[patch.index, patch.columns] = patch
+    table = table.reset_index()
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
 
 
 def busiest_nodes(edges: pd.DataFrame, count: int | None = None) -> np.ndarray:
@@ -374,8 +403,8 @@ def sensitivity_table(
                         block_edges, block_windows, labels = add_coordinated_blocks(
                             surge_edges, surge_windows, block, positions
                         )
-                        features = compute_feature_table(
-                            block_edges, block_windows, weight=weight, labels=labels
+                        features = _patched_block_table(
+                            evaluated_clean, block_edges, block_windows, labels, positions, weight
                         )
                         victim_for_row = None  # у блоку немає однієї жертви
                     else:
