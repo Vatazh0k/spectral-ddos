@@ -7361,6 +7361,7 @@ def test_block_is_dense_but_not_branched():
     # двочасткового графа K(k,k) дорівнює k — тож спектр бачить те, чого не бачить степінь
     from specad.features import window_features
     from specad.injection import BlockConfig, block_addresses, block_frame
+    from tests.test_features import star_edges
 
     k = 12
     cfg = BlockConfig(n_sources=k, n_targets=k)
@@ -7373,11 +7374,13 @@ def test_block_is_dense_but_not_branched():
     assert f["n_nodes"] == 2 * k
     assert f["max_degree"] == k
     assert np.isclose(f["lambda1_bin"], k, rtol=1e-6)
-    # для порівняння: зірка з такою самою кількістю ребер має величезний степінь,
-    # але меншу λ₁ — рівно навпаки
-    star = window_features(star_edges(k * k))
-    assert star["max_degree"] == k * k
-    assert star["lambda1_bin"] < f["lambda1_bin"]
+    # порівняння за кількістю вершин, а не ребер: зірка з тією самою кількістю вершин має
+    # удвічі більший степінь, але втричі меншу λ₁ — рівно те, що й розрізняє два методи.
+    # (За однакової кількості ребер λ₁ збіглися б: зірка з k² ребер теж має λ₁ = k.)
+    star = window_features(star_edges(2 * k - 1))
+    assert star["n_nodes"] == 2 * k
+    assert star["max_degree"] == 2 * k - 1 > f["max_degree"]
+    assert star["lambda1_bin"] < 0.5 * f["lambda1_bin"]
 ```
 
 Додати в `tests/test_pipeline.py`:
