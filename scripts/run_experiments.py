@@ -191,6 +191,13 @@ def main() -> None:
         help="скільком вікнам додати доброякісний спалах (flash crowd) для порівняння "
         "спектральних ознак із лічильниками обсягу",
     )
+    ap.add_argument(
+        "--surge-servers",
+        type=int,
+        default=0,
+        help="скільки серверів фону приймають спалах (0 — n_bots // 20)",
+    )
+    ap.add_argument("--surge-packets", type=int, default=3, help="пакетів на клієнта у спалаху")
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--fpr-target", type=float, default=0.01)
     ap.add_argument(
@@ -235,6 +242,8 @@ def main() -> None:
             weight=args.weight,
             fpr_target=args.fpr_target,
             n_surges=args.surges,
+            surge_servers=args.surge_servers,
+            surge_packets=args.surge_packets,
         )
         draw = plot_e1
 
@@ -270,6 +279,8 @@ def main() -> None:
                 weight=weight,
                 fpr_target=args.fpr_target,
                 n_surges=args.surges,
+                surge_servers=args.surge_servers,
+                surge_packets=args.surge_packets,
             )
             part["ablation"] = f"weight={weight}"
             parts.append(part)
@@ -290,6 +301,8 @@ def main() -> None:
             fpr_target=args.fpr_target,
             specs=tuple(leave_one_out_specs(DETECTOR_SPECS[0])),
             n_surges=args.surges,
+            surge_servers=args.surge_servers,
+            surge_packets=args.surge_packets,
         )
         loo["ablation"] = "leave-one-out"
         parts.append(loo)

@@ -163,9 +163,29 @@ def surge_frame(
     )
 
 
-def surge_addresses(cfg: SurgeConfig, exclude: set[int]) -> tuple[np.ndarray, np.ndarray]:
-    """Адреси клієнтів спалаху й серверів, на які він розподіляється."""
-    needed = cfg.n_clients + cfg.n_servers
+def surge_addresses(
+    cfg: SurgeConfig, exclude: set[int], targets: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси клієнтів спалаху й серверів, на які він розподіляється.
+
+    targets задає наявні сервери фону: справжній наплив клієнтів іде саме на них, і лише
+    тоді спалах підіймає степінь наявної вершини. Без targets сервери беруться з того ж
+    діапазону, що й клієнти, і спалах утворює ліс роз'єднаних зірок — такий спалах не
+    збуджує жодної концентраційної ознаки, тож як контроль він надто слабкий.
+
+    З targets серверами стають перші cfg.n_servers цілей (або всі, якщо їх менше: у
+    малому фоні просто немає стільки вузлів), а клієнти беруться з 172.16.0.0/16 в обхід
+    і exclude, і самих цілей.
+    """
+    if targets is not None:
+        servers = np.asarray(targets, dtype=np.uint32)[: cfg.n_servers]
+        if len(servers) == 0:
+            raise ValueError("список цілей спалаху порожній: спалаху нікуди йти")
+        exclude = exclude | {int(ip) for ip in servers}
+        needed = cfg.n_clients
+    else:
+        servers = None
+        needed = cfg.n_clients + cfg.n_servers
     in_range = sum(1 for ip in exclude if SURGE_CLIENT_NET <= ip < SURGE_CLIENT_NET + SURGE_CLIENT_SIZE)
     if needed > SURGE_CLIENT_SIZE - in_range:
         raise ValueError(
@@ -187,6 +207,8 @@ def surge_addresses(cfg: SurgeConfig, exclude: set[int]) -> tuple[np.ndarray, np
             if len(picked) == needed:
                 break
     addresses = np.array(picked, dtype=np.uint32)
+    if servers is not None:
+        return addresses, servers
     return addresses[: cfg.n_clients], addresses[cfg.n_clients :]
 
 

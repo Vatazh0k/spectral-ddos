@@ -13,8 +13,10 @@ from typing import Sequence
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import roc_auc_score
 
 from .detectors import (
+    DEGREE_COLUMNS,
     ENTROPY_COLUMNS,
     MAD_SCALE,
     SPECTRAL_COLUMNS,
@@ -48,6 +50,7 @@ DETECTOR_SPECS = (
     DetectorSpec("B1", VOLUME_COLUMNS, "robust_z"),
     DetectorSpec("B2", ENTROPY_COLUMNS, "robust_z"),
     DetectorSpec("B3", STRUCTURE_COLUMNS, "robust_z"),
+    DetectorSpec("B4", DEGREE_COLUMNS, "robust_z"),
 )
 
 
@@ -145,6 +148,38 @@ def _alarm_rate_on(
     return float(alarms(scores[mask], threshold).mean())
 
 
+def _auc_attack_vs_surge(
+    features: pd.DataFrame,
+    spec: DetectorSpec,
+    detector,
+    attacked: np.ndarray,
+    surge: np.ndarray,
+) -> float:
+    """ROC-AUC розрізнення атакованих вікон і вікон зі спалахом; NaN, якщо однієї групи немає.
+
+    Не залежить від порога, тому саме це порівняння чесне: фактичні FPR детекторів різні,
+    і «однаковий recall» у них не означає однакових умов.
+    """
+    if not attacked.any() or not surge.any():
+        return float("nan")
+    scores = detector.score(_finite_matrix(features, spec))
+    pick = attacked | surge
+    return float(roc_auc_score(attacked[pick].astype(int), scores[pick]))
+
+
+def busiest_nodes(edges: pd.DataFrame, count: int | None = None) -> np.ndarray:
+    """Вузли фону від найнавантаженішого: за кількістю ребер, у які вони входять, за весь день.
+
+    Це сума степенів вузла по вікнах, тобто саме ті сервери, на які й сідає справжній
+    наплив клієнтів. Рівні навантаження розв'язуються за зростанням адреси: порядок
+    не мусить залежати від того, як pandas упорядковує рівні значення.
+    """
+    loads = pd.concat([edges["ip_a"], edges["ip_b"]]).value_counts()
+    order = np.lexsort((loads.index.to_numpy(), -loads.to_numpy()))
+    ranked = loads.index.to_numpy()[order].astype(np.uint32)
+    return ranked if count is None else ranked[:count]
+
+
 def detectability_threshold(
     normal_lambda1: np.ndarray, victim_degree: float, k: float = 3.0
 ) -> float:
@@ -182,6 +217,8 @@ def sensitivity_table(
     specs: Sequence[DetectorSpec] = DETECTOR_SPECS,
     n_surges: int = 0,
     surge_clients: int = 0,
+    surge_servers: int = 0,
+    surge_packets: int = 3,
 ) -> pd.DataFrame:
     """E1: recall залежно від сценарію, кількості джерел, інтенсивності та детектора.
 
@@ -204,14 +241,27 @@ def sensitivity_table(
     surge_alarm_rate — це частка тривог детектора саме на цих вікнах. Лічильники обсягу
     реагують і на атаку, і на наплив клієнтів, а спектральні ознаки мусять відрізняти
     концентрацію від обсягу; без цього контролю порівняння з лічильниками нічого не доводить.
-    surge_clients = 0 означає «стільки клієнтів, скільки джерел у найбільшій атаці сітки».
+
+    Спалах будується для кожного значення сітки окремо й у масштабі атаки: стільки клієнтів,
+    скільки ботів (surge_clients > 0 фіксує це число), і n // 20 серверів (surge_servers > 0
+    фіксує їх кількість), по surge_packets пакетів на клієнта. Серверами стають найбільш
+    навантажені вузли фону, а не свіжі вигадані адреси: справжній наплив клієнтів іде саме
+    на них, і лише тоді він підіймає степінь наявної вершини. Спалах із вигаданими серверами
+    — ліс роз'єднаних зірок зі степенем 10 і λ₁ ≈ 3.2, нижче за фон, — не міг би збудити
+    жодної концентраційної ознаки за жодного розміру, тож як контроль був надто слабким.
     Калібрування лишається на чистому дні без спалахів: інакше детектор навчився б вважати
     наплив клієнтів типовим тлом, і експеримент втратив би сенс.
+
+    auc_attack_vs_surge — ROC-AUC розрізнення атакованих вікон і вікон зі спалахом на
+    оцінюваному дні. Вона не залежить від порога, тому саме її подають як головне порівняння:
+    фактичні частки хибних тривог у детекторів різні, і «однаковий recall» не означає
+    однакових умов. Порівнювати спектральні детектори слід із B4 (лише max_degree), а не з B3.
 
     Частку хибних тривог на спалахах рахують на добі зі спалахами, але без атак. EWMA
     переносить сплеск атаки на кілька наступних вікон, тож на добі з атаками спалах одразу
     після атаки здавався б хибною тривогою спалаху, а сила атаки впливала б на «хибні»
-    тривоги; через це число не залежить ні від сценарію, ні від N, ні від seed-а.
+    тривоги; через це число не залежить ні від сценарію, ні від seed-а, а від N залежить
+    лише через розмір спалаху.
     """
     clean = compute_feature_table(edges, windows, weight=weight)
     calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
@@ -222,22 +272,42 @@ def sensitivity_table(
         scores = det.score(clean[list(spec.columns)].to_numpy(dtype=np.float64))
         heldout_fpr[name] = float(alarms(scores[held_out], thr).mean())
 
-    # оцінюваний день: ті самі вікна, але зі спалахами; калібрування вище їх не бачило
-    surge_mask = np.zeros(len(windows), dtype=bool)
-    surge_edges, surge_windows = edges, windows
-    evaluated_clean = clean
-    if n_surges:
-        n_clients = surge_clients or max(int(x) for x in n_bots_grid)
-        surge_cfg = SurgeConfig(n_clients=n_clients, n_servers=max(2, n_clients // 10))
-        surge_positions = choose_start_windows(windows, n_surges, 1, 7919)
-        surge_edges, surge_windows, surge_mask = add_benign_surges(
-            edges, windows, surge_cfg, surge_positions
-        )
-        evaluated_clean = compute_feature_table(surge_edges, surge_windows, weight=weight)
-    surge_alarm_rate = {
-        name: _alarm_rate_on(evaluated_clean, spec, det, thr, surge_mask)
-        for name, (spec, det, thr) in calibrated.items()
-    }
+    # оцінюваний день: ті самі вікна, але зі спалахами; калібрування вище їх не бачило.
+    # Спалах залежить від N, тож день будується ліниво для кожного значення сітки й
+    # кешується між сценаріями, які ділять значення сітки.
+    surge_positions = choose_start_windows(windows, n_surges, 1, 7919) if n_surges else []
+    ranked_nodes = busiest_nodes(edges) if n_surges else None
+    no_surges = (
+        edges,
+        windows,
+        np.zeros(len(windows), dtype=bool),
+        clean,
+        {name: float("nan") for name in calibrated},
+    )
+    evaluated_days: dict[int, tuple] = {}
+
+    def evaluated_day(n_bots: int) -> tuple:
+        """(ребра, вікна, маска спалахів, ознаки, частка тривог на спалахах) для N ботів."""
+        if not n_surges:
+            return no_surges
+        if n_bots not in evaluated_days:
+            n_clients = surge_clients or n_bots
+            surge_cfg = SurgeConfig(
+                n_clients=n_clients,
+                n_servers=surge_servers or max(1, n_clients // 20),
+                packets_per_client=surge_packets,
+            )
+            day_edges, day_windows, day_mask = add_benign_surges(
+                edges, windows, surge_cfg, surge_positions,
+                targets=ranked_nodes[: surge_cfg.n_servers],
+            )
+            day_features = compute_feature_table(day_edges, day_windows, weight=weight)
+            rates = {
+                name: _alarm_rate_on(day_features, spec, det, thr, day_mask)
+                for name, (spec, det, thr) in calibrated.items()
+            }
+            evaluated_days[n_bots] = (day_edges, day_windows, day_mask, day_features, rates)
+        return evaluated_days[n_bots]
 
     victim_degree = float(
         ((edges["ip_a"] == victim) | (edges["ip_b"] == victim))
@@ -268,6 +338,9 @@ def sensitivity_table(
         else:
             grid = tuple(int(x) for x in n_bots_grid)
         for n_bots in grid:
+            surge_edges, surge_windows, surge_mask, evaluated_clean, surge_alarm_rate = (
+                evaluated_day(int(n_bots))
+            )
             for ratio in volume_ratios:
                 for seed in seeds:
                     overrides: dict = {"seed": int(seed)}
@@ -290,6 +363,7 @@ def sensitivity_table(
                     features = feature_table_with_injection(
                         evaluated_clean, surge_edges, surge_windows, cfg, positions, weight=weight
                     )
+                    attacked = features["label"].to_numpy().astype(bool)
                     for name, (spec, det, thr) in calibrated.items():
                         metrics = evaluate_on(features, spec, det, thr, victim=victim)
                         rows.append(
@@ -304,6 +378,9 @@ def sensitivity_table(
                                 "fpr_heldout": heldout_fpr[name],
                                 "surge_windows": int(surge_mask.sum()),
                                 "surge_alarm_rate": surge_alarm_rate[name],
+                                "auc_attack_vs_surge": _auc_attack_vs_surge(
+                                    features, spec, det, attacked, surge_mask
+                                ),
                                 **metrics,
                             }
                         )

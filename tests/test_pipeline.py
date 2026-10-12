@@ -321,3 +321,31 @@ def test_benign_surge_refuses_an_unknown_window():
     edges, windows = background(10)
     with pytest.raises(ValueError, match="вікна 99"):
         add_benign_surges(edges, windows, SurgeConfig(n_clients=10, n_servers=2), positions=[99])
+
+
+def test_surge_on_busy_servers_raises_their_degree():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    busy = np.array([edges["ip_b"].iloc[0]], dtype=np.uint32)
+    cfg = SurgeConfig(n_clients=40, n_servers=1)
+    out_edges, _, mask = add_benign_surges(edges, windows, cfg, positions=[6], targets=busy)
+    part = out_edges[out_edges["window_id"] == 6]
+    touching = ((part["ip_a"] == busy[0]) | (part["ip_b"] == busy[0])).sum()
+    assert touching >= 40  # спалах сів саме на наявний сервер
+    assert mask.sum() == 1
+
+
+def test_surge_clients_may_repeat_across_windows():
+    # кожне вікно — окремий граф, тож один і той самий клієнт у різних вікнах нічого не ламає;
+    # інакше спалах із N = 5000 у кількох вікнах вичерпав би діапазон 172.16.0.0/16
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    busy = np.array([edges["ip_b"].iloc[0]], dtype=np.uint32)
+    cfg = SurgeConfig(n_clients=30000, n_servers=1)
+    out_edges, _, mask = add_benign_surges(edges, windows, cfg, positions=[2, 5, 9], targets=busy)
+    assert mask.sum() == 3
+    assert len(out_edges) == len(edges) + 3 * 30000

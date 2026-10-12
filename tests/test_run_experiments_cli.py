@@ -52,8 +52,8 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
     assert {"seed", "volume_ratio", "fpr_heldout", "fpr_all_windows", "k_effective"} <= set(table.columns)
     assert sorted(table["seed"].unique()) == [0, 1]
-    # два сценарії × дві сітки N × п'ять детекторів × два seed-и з команди вище
-    assert len(table) == 2 * 2 * 5 * 2
+    # два сценарії × дві сітки N × шість детекторів × два seed-и з команди вище
+    assert len(table) == 2 * 2 * 6 * 2
     assert table["dt_label"].unique().tolist() == [30]
     assert (tmp_path / "figures" / "E1_w30.pdf").exists()
 
@@ -86,7 +86,7 @@ def test_e2_writes_metrics_for_every_detector(tmp_path):
     proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E2.csv")
-    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2", "B3"]
+    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2", "B3", "B4"]
     assert {"precision", "recall", "f1", "fpr_all_windows", "mean_delay_windows"} <= set(table.columns)
     assert (tmp_path / "figures" / "E2.pdf").exists()
     assert {"top1_accuracy", "top3_accuracy", "localized_windows"} <= set(table.columns)
@@ -273,6 +273,26 @@ def test_e1_reports_benign_surge_false_alarms(tmp_path):
     assert table["surge_windows"].unique().tolist() == [4]
     assert (tmp_path / "figures" / "E1_w30.pdf").exists()
     assert (tmp_path / "figures" / "E1_w30_tradeoff.pdf").exists()
+
+
+def test_e1_accepts_the_surge_shape_options_and_reports_auc(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S2", "--n-bots-grid", "50",
+        "--positions", "3", "--seeds", "0", "--surges", "4",
+        "--surge-servers", "2", "--surge-packets", "2", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    assert "auc_attack_vs_surge" in table.columns
+    assert table["detector"].tolist()[-1] == "B4"
 
 
 def tradeoff_rows():

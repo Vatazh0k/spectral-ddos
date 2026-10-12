@@ -151,12 +151,18 @@ def add_benign_surges(
     windows: pd.DataFrame,
     cfg: SurgeConfig,
     positions: Sequence[int],
+    targets: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Доброякісні спалахи у вказаних вікнах: ребра, оновлені підсумки й маска вікон.
 
     Мітки атак не ставляться: спалах — це нормальний трафік. Маска потрібна, щоб
     порахувати частку хибних тривог саме на цих вікнах — це і є вирішальне порівняння
     спектральних ознак із лічильниками обсягу.
+
+    targets — наявні сервери фону, на які сідає спалах (див. surge_addresses). Клієнти
+    різних вікон можуть збігатися: кожне вікно є окремим графом, а розподіл кожного
+    спалаху залежить від його позиції через seed. Тому адреси клієнтів не накопичуються
+    в exclude, і спалах із тисячами клієнтів у кількох вікнах не вичерпує діапазон.
     """
     ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
     id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
@@ -169,8 +175,7 @@ def add_benign_surges(
         wid = int(start)
         if wid not in ts_by_window:
             raise ValueError(f"вікна {wid} немає в таблиці вікон")
-        clients, servers = surge_addresses(cfg_i, exclude)
-        exclude |= set(int(ip) for ip in clients) | set(int(ip) for ip in servers)
+        clients, servers = surge_addresses(cfg_i, exclude, targets)
         frames.append(surge_frame(cfg_i, wid, ts_by_window[wid], clients, servers))
         added = cfg_i.n_clients * cfg_i.packets_per_client
         _add_window_traffic(out_windows, id_to_row[wid], added, added * cfg_i.bytes_per_packet)

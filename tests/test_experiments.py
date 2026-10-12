@@ -46,9 +46,9 @@ def normal_features(n: int = 200, seed: int = 0) -> pd.DataFrame:
     )
 
 
-def test_detector_specs_cover_d1_d2_b1_b2_b3():
+def test_detector_specs_cover_d1_d2_b1_b2_b3_b4():
     names = [s.name for s in DETECTOR_SPECS]
-    assert names == ["D1", "D2", "B1", "B2", "B3"]
+    assert names == ["D1", "D2", "B1", "B2", "B3", "B4"]
     assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["D1"] == SPECTRAL_COLUMNS
     assert dict((s.name, s.columns) for s in DETECTOR_SPECS)["B1"] == VOLUME_COLUMNS
 
@@ -312,7 +312,7 @@ def test_s4_grid_is_extended_to_5000_sources():
 
 def test_structural_baseline_is_part_of_the_comparison():
     names = [spec.name for spec in DETECTOR_SPECS]
-    assert names == ["D1", "D2", "B1", "B2", "B3"]
+    assert names == ["D1", "D2", "B1", "B2", "B3", "B4"]
     structural = next(spec for spec in DETECTOR_SPECS if spec.name == "B3")
     assert structural.columns == ("n_nodes", "n_edges", "max_degree")
 
@@ -399,27 +399,34 @@ def test_surge_false_alarms_are_measured_on_the_day_without_attacks():
     # EWMA переносить сплеск атаки на кілька наступних вікон; якби частку хибних тривог брали
     # з доби з атаками, вікно спалаху одразу після атаки рахувалося б хибною тривогою спалаху
     from specad.detectors import alarms
+    from specad.experiments import busiest_nodes
     from specad.injection import SurgeConfig, choose_start_windows
     from specad.pipeline import add_benign_surges
 
     edges, windows = noisy_day()
     table = sensitivity_table(
-        edges, windows, scenarios=("S2",), n_bots_grid=(150,), victim=VICTIM,
+        edges, windows, scenarios=("S2",), n_bots_grid=(60, 150), victim=VICTIM,
         n_positions=30, seeds=(0, 1), n_surges=40,
     )
     # частка не залежить від seed-а, тобто від того, куди потрапили атаки
-    assert (table.groupby("detector")["surge_alarm_rate"].nunique() == 1).all()
+    assert (table.groupby(["detector", "n_bots"])["surge_alarm_rate"].nunique() == 1).all()
 
     clean = compute_feature_table(edges, windows)
-    surged_edges, surged_windows, mask = add_benign_surges(
-        edges, windows, SurgeConfig(n_clients=150, n_servers=15), choose_start_windows(windows, 40, 1, 7919)
-    )
-    surged = compute_feature_table(surged_edges, surged_windows)
-    for spec in DETECTOR_SPECS:
-        det, thr = calibrate(clean, spec)
-        scores = det.score(surged[list(spec.columns)].to_numpy(dtype=np.float64))
-        got = table.loc[table["detector"] == spec.name, "surge_alarm_rate"].iloc[0]
-        assert got == pytest.approx(alarms(scores[mask], thr).mean())
+    ranked = busiest_nodes(edges)
+    for n_bots in (60, 150):
+        # спалах будується окремо для кожного N, у масштабі атаки, і сідає на найбільш
+        # навантажені сервери фону
+        cfg = SurgeConfig(n_clients=n_bots, n_servers=max(1, n_bots // 20))
+        surged_edges, surged_windows, mask = add_benign_surges(
+            edges, windows, cfg, choose_start_windows(windows, 40, 1, 7919),
+            targets=ranked[: cfg.n_servers],
+        )
+        surged = compute_feature_table(surged_edges, surged_windows)
+        for spec in DETECTOR_SPECS:
+            det, thr = calibrate(clean, spec)
+            scores = det.score(surged[list(spec.columns)].to_numpy(dtype=np.float64))
+            rows = table[(table["detector"] == spec.name) & (table["n_bots"] == n_bots)]
+            assert rows["surge_alarm_rate"].iloc[0] == pytest.approx(alarms(scores[mask], thr).mean())
 
 
 def test_surges_do_not_enter_the_calibration():
@@ -433,3 +440,64 @@ def test_surges_do_not_enter_the_calibration():
     assert plain["threshold"].tolist() == surged["threshold"].tolist()
     assert plain["fpr_heldout"].tolist() == surged["fpr_heldout"].tolist()
     assert plain["surge_alarm_rate"].isna().all() and plain["surge_windows"].eq(0).all()
+
+
+def test_degree_counter_is_a_baseline_of_its_own():
+    # B3 змішує степінь із розміром графа і провалюється через розмір; твердження роботи
+    # мусить порівнюватися з окремим лічильником степеня
+    names = [spec.name for spec in DETECTOR_SPECS]
+    assert names == ["D1", "D2", "B1", "B2", "B3", "B4"]
+    degree = next(spec for spec in DETECTOR_SPECS if spec.name == "B4")
+    assert degree.columns == ("max_degree",)
+
+
+def test_auc_between_attacks_and_surges_is_reported():
+    edges, windows = noisy_day(240)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(80,), victim=VICTIM,
+        n_positions=5, seeds=(0,), n_surges=8,
+    )
+    assert "auc_attack_vs_surge" in table.columns
+    values = table["auc_attack_vs_surge"].to_numpy()
+    assert np.all((values >= 0.0) & (values <= 1.0))
+    # випадкове розрізнення дало б 0.5; концентраційний детектор мусить бути помітно вище
+    assert table.set_index("detector")["auc_attack_vs_surge"]["D1"] > 0.6
+
+
+def test_busiest_nodes_are_ranked_by_load_with_a_stable_tie_break():
+    from specad.experiments import busiest_nodes
+
+    edges, _ = noisy_day(60)
+    ranked = busiest_nodes(edges)
+    loads = pd.concat([edges["ip_a"], edges["ip_b"]]).value_counts()
+    # найнавантаженіший вузол фону — жертва фікстури: вона отримує 40 % потоків
+    assert int(ranked[0]) == VICTIM
+    assert ranked.dtype == np.uint32 and len(ranked) == len(loads)
+    ordered = loads.loc[ranked.astype(loads.index.dtype)].to_numpy()
+    assert (np.diff(ordered) <= 0).all()
+    # рівні навантаження розв'язуються за зростанням адреси, тож порядок відтворюваний
+    tied = np.flatnonzero(np.diff(ordered) == 0)
+    assert all(ranked[i] < ranked[i + 1] for i in tied)
+    assert np.array_equal(busiest_nodes(edges, 3), ranked[:3])
+
+
+def test_surge_scales_with_the_attack_and_lands_on_background_servers():
+    # спалах будується для кожного N окремо: стільки клієнтів, скільки ботів, і n // 20 серверів
+    from specad.experiments import busiest_nodes
+    from specad.injection import SurgeConfig, choose_start_windows
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = noisy_day(60)
+    ranked = busiest_nodes(edges)
+    positions = choose_start_windows(windows, 4, 1, 7919)
+    for n_bots, servers in ((40, 2), (200, 10)):
+        cfg = SurgeConfig(n_clients=n_bots, n_servers=servers)
+        out_edges, _, mask = add_benign_surges(
+            edges, windows, cfg, positions, targets=ranked[:servers]
+        )
+        added = out_edges.merge(edges, how="left", indicator=True, on=list(edges.columns))
+        added = added[added["_merge"] == "left_only"]
+        assert len(added) == 4 * n_bots
+        touched = pd.concat([added["ip_a"], added["ip_b"]])
+        hit = touched[touched.isin(ranked[:servers])]
+        assert len(hit) == len(added)  # кожне ребро спалаху кінчається на цільовому сервері

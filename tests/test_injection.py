@@ -296,3 +296,33 @@ def test_surge_addresses_are_distinct_reproducible_and_refuse_overflow():
     # діапазон скінченний: запит понад нього мусить дати помилку, а не нескінченний цикл
     with pytest.raises(ValueError, match="діапазон"):
         surge_addresses(SurgeConfig(n_clients=SURGE_CLIENT_SIZE, n_servers=1), exclude=set())
+
+
+def test_surge_can_target_existing_servers():
+    # справжній наплив клієнтів іде на наявні сервери, а не на свіжі вигадані адреси:
+    # інакше спалах утворює ліс роз'єднаних зірок, якого жодна концентраційна ознака не бачить
+    from specad.injection import SurgeConfig, surge_addresses
+
+    cfg = SurgeConfig(n_clients=50, n_servers=3)
+    targets = np.array([ip_to_int("10.0.0.7"), ip_to_int("10.0.0.8"), ip_to_int("10.0.0.9")], dtype=np.uint32)
+    clients, servers = surge_addresses(cfg, exclude=set(), targets=targets)
+    assert len(clients) == 50
+    assert set(servers.tolist()) == set(targets.tolist())
+    # без targets поведінка попередня: сервери беруться з того ж діапазону, що й клієнти
+    _, fresh = surge_addresses(cfg, exclude=set())
+    assert not set(fresh.tolist()) & set(targets.tolist())
+
+
+def test_surge_targets_may_be_fewer_than_servers_but_not_empty():
+    from specad.injection import SurgeConfig, surge_addresses
+
+    cfg = SurgeConfig(n_clients=20, n_servers=5)
+    one = np.array([ip_to_int("10.0.0.7")], dtype=np.uint32)
+    _, servers = surge_addresses(cfg, exclude=set(), targets=one)
+    assert servers.tolist() == one.tolist()  # фон має менше вузлів, ніж просить спалах
+    with pytest.raises(ValueError, match="цілей"):
+        surge_addresses(cfg, exclude=set(), targets=np.array([], dtype=np.uint32))
+    # клієнти не збігаються з цілями, навіть якщо ціль лежить у діапазоні клієнтів
+    inside = np.array([ip_to_int("172.16.0.5")], dtype=np.uint32)
+    clients, _ = surge_addresses(SurgeConfig(n_clients=65535, n_servers=1), exclude=set(), targets=inside)
+    assert int(inside[0]) not in set(clients.tolist())
