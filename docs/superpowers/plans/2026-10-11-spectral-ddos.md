@@ -3686,7 +3686,7 @@ def main() -> None:
     ap.add_argument("--features", default="", help="ознаки дня з атаками (E2)")
     ap.add_argument("--normal-features", default="", help="чисті ознаки для калібрування (E2)")
     ap.add_argument("--victim", default="192.168.10.50")
-    ap.add_argument("--scenarios", default="S1,S2,S3,S4")
+    ap.add_argument("--scenarios", default="S1,S2,S3,S4,S5")
     ap.add_argument("--n-bots-grid", default="1,10,50,100,500,2000")
     ap.add_argument("--positions", type=int, default=20)
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
@@ -4161,7 +4161,15 @@ EOF
     --edges data/edges/monday_w30.parquet --windows data/windows/monday_w30.parquet
 ```
 
-Очікується: CSV і PDF для кожного експерименту. Ключові числа (recall D1 проти B1 на S2, N* проти емпіричного порога, F1 на реальних атаках, мс на вікно) виписати в журнал прогону — саме вони йдуть у розділ 4 роботи.
+Очікується: CSV і PDF для кожного експерименту. Ключові числа виписати в журнал прогону — саме
+вони йдуть у розділ 4 роботи: AUC розрізнення атак і доброякісних спалахів для D1 проти B4 на
+сценаріях S1–S4 (очікується рівність) і на S5 (очікується перевага спектра), межа виявлюваності за
+k на S5, N* проти емпіричної кривої, F1 на реальних атаках, мілісекунди на вікно.
+
+Зауваження про вартість: сценарій S5 перераховує ознаки цілого дня для кожної сторони блоку, тож
+при п'яти значеннях k і трьох seed-ах це хвилини на денному файлі. Якщо це заважає — у
+`sensitivity_table` для S5 можна перейти на перерахунок лише зачеплених вікон
+(`compute_feature_table(..., only_windows=positions)`), як це вже робить `feature_table_with_injection`.
 
 - [ ] **Крок 9: Абляція за розміром вікна**
 

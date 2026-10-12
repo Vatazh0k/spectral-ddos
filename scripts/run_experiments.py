@@ -197,7 +197,7 @@ def main() -> None:
     ap.add_argument("--features", default="", help="ознаки дня з атаками (E2)")
     ap.add_argument("--normal-features", default="", help="чисті ознаки для калібрування (E2)")
     ap.add_argument("--victim", default="192.168.10.50")
-    ap.add_argument("--scenarios", default="S1,S2,S3,S4")
+    ap.add_argument("--scenarios", default="S1,S2,S3,S4,S5")
     ap.add_argument("--n-bots-grid", default="1,10,50,100,500,2000")
     ap.add_argument("--positions", type=int, default=20)
     ap.add_argument("--seeds", default="0,1,2", help="seed-и для повторів кожної конфігурації")
