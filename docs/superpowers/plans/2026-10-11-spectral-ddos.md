@@ -7069,6 +7069,251 @@ git commit -m "Доброякісні спалахи як контроль у E1
 
 ---
 
+### Задача 22: чесне порівняння — лічильник степеня як окремий базовий метод
+
+**Файли:**
+- Змінити: `src/specad/detectors.py` (`DEGREE_COLUMNS`)
+- Змінити: `src/specad/experiments.py` (B4, `auc_attack_vs_surge`, розмір спалаху за N)
+- Змінити: `src/specad/injection.py` (спалах іде на наявні сервери фону)
+- Змінити: `src/specad/pipeline.py` (`add_benign_surges` приймає цілі)
+- Змінити: `scripts/run_experiments.py` (`--surge-servers`, `--surge-packets`)
+- Змінити: `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md`
+- Тест: `tests/test_experiments.py`, `tests/test_injection.py`, `tests/test_pipeline.py`
+
+**Чому.** Заміри задачі 21 дали негативний результат там, де робота його не очікувала, і три
+причини, через які порівняння досі нечесне.
+
+1. **Немає окремого лічильника степеня.** B3 змішує `max_degree` з `n_nodes` і `n_edges`, і саме
+   через лічильники розміру він провалюється на доброякісних спалахах (хибні тривоги 0.53–1.00).
+   Тому твердження «спектр дає менше хибних тривог, ніж лічильники степеня» виглядає доведеним,
+   хоча насправді не перевірене: окремий `max_degree` має хибні тривоги 0.03 і recall не гірший за
+   спектральні детектори. Додається базовий метод **B4 = (`max_degree`,)**, і подальші твердження
+   роботи формулюються проти нього, а не проти B3.
+2. **Пороги в детекторів різні**, тож «однаковий recall» не означає «однаковий FPR». Додається
+   колонка `auc_attack_vs_surge` — площа під ROC для розрізнення атакованих вікон і вікон зі
+   спалахом. Вона не залежить від порога, і саме її треба подавати як головне порівняння.
+3. **Спалах був нереалістичний і однакового розміру для всіх N.** Клієнти йшли на свіжі вигадані
+   сервери, тож спалах утворював ліс роз'єднаних зірок зі степенем 10 і λ₁ ≈ 3.2 — нижче за фон,
+   отже він узагалі не міг збудити жодної концентраційної ознаки. Тепер спалах іде на найбільш
+   навантажені сервери фону (саме так виглядає справжній наплив клієнтів), а його розмір
+   масштабується разом із кількістю ботів атаки.
+
+**Інтерфейси:**
+- Віддає: `detectors.DEGREE_COLUMNS == ("max_degree",)`; `DetectorSpec("B4", DEGREE_COLUMNS, "robust_z")`
+  у `DETECTOR_SPECS`; колонку `auc_attack_vs_surge`; `surge_addresses(cfg, exclude, targets=None)`;
+  `add_benign_surges(edges, windows, cfg, positions, targets=None)`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_degree_counter_is_a_baseline_of_its_own():
+    # B3 змішує степінь із розміром графа і провалюється через розмір; твердження роботи
+    # мусить порівнюватися з окремим лічильником степеня
+    names = [spec.name for spec in DETECTOR_SPECS]
+    assert names == ["D1", "D2", "B1", "B2", "B3", "B4"]
+    degree = next(spec for spec in DETECTOR_SPECS if spec.name == "B4")
+    assert degree.columns == ("max_degree",)
+
+
+def test_auc_between_attacks_and_surges_is_reported():
+    edges, windows = noisy_day(240)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(80,), victim=VICTIM,
+        n_positions=5, seeds=(0,), n_surges=8,
+    )
+    assert "auc_attack_vs_surge" in table.columns
+    values = table["auc_attack_vs_surge"].to_numpy()
+    assert np.all((values >= 0.0) & (values <= 1.0))
+    # випадкове розрізнення дало б 0.5; концентраційний детектор мусить бути помітно вище
+    assert table.set_index("detector")["auc_attack_vs_surge"]["D1"] > 0.6
+```
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_surge_can_target_existing_servers():
+    # справжній наплив клієнтів іде на наявні сервери, а не на свіжі вигадані адреси:
+    # інакше спалах утворює ліс роз'єднаних зірок, якого жодна концентраційна ознака не бачить
+    from specad.injection import SurgeConfig, surge_addresses
+
+    cfg = SurgeConfig(n_clients=50, n_servers=3)
+    targets = np.array([ip_to_int("10.0.0.7"), ip_to_int("10.0.0.8"), ip_to_int("10.0.0.9")], dtype=np.uint32)
+    clients, servers = surge_addresses(cfg, exclude=set(), targets=targets)
+    assert len(clients) == 50
+    assert set(servers.tolist()) == set(targets.tolist())
+    # без targets поведінка попередня: сервери беруться з того ж діапазону, що й клієнти
+    _, fresh = surge_addresses(cfg, exclude=set())
+    assert not set(fresh.tolist()) & set(targets.tolist())
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_surge_on_busy_servers_raises_their_degree():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    busy = np.array([edges["ip_b"].iloc[0]], dtype=np.uint32)
+    cfg = SurgeConfig(n_clients=40, n_servers=1)
+    out_edges, _, mask = add_benign_surges(edges, windows, cfg, positions=[6], targets=busy)
+    part = out_edges[out_edges["window_id"] == 6]
+    touching = ((part["ip_a"] == busy[0]) | (part["ip_b"] == busy[0])).sum()
+    assert touching >= 40  # спалах сів саме на наявний сервер
+    assert mask.sum() == 1
+```
+
+(якщо фікстури `noisy_day` ще немає в `tests/test_experiments.py`, вона додається поряд із
+`normal_features`: денний фон із випадковими ребрами, щоб MAD не був нульовим)
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_experiments.py tests/test_injection.py tests/test_pipeline.py -q
+```
+
+Очікується: список детекторів без B4, `KeyError: 'auc_attack_vs_surge'`, `TypeError` про
+невідомий аргумент `targets`.
+
+- [ ] **Крок 3: Базовий метод B4**
+
+У `src/specad/detectors.py`:
+
+```python
+DEGREE_COLUMNS = ("max_degree",)
+"""Базовий метод B4: лише максимальний степінь вершини.
+
+Окремо від B3, бо той змішує степінь із розміром графа і провалюється саме через розмір.
+Для атаки-зірки це найсильніший неспектральний конкурент: степінь зростає з кількістю
+джерел лінійно, а λ₁ — як корінь, тож твердження роботи мусить порівнюватися саме з ним.
+"""
+```
+
+У `src/specad/experiments.py` до `DETECTOR_SPECS` додається:
+
+```python
+    DetectorSpec("B4", DEGREE_COLUMNS, "robust_z"),
+```
+
+- [ ] **Крок 4: Площа під ROC для атак проти спалахів**
+
+У `src/specad/experiments.py`:
+
+```python
+def _auc_attack_vs_surge(
+    features: pd.DataFrame,
+    spec: DetectorSpec,
+    detector,
+    attacked: np.ndarray,
+    surge: np.ndarray,
+) -> float:
+    """ROC-AUC розрізнення атакованих вікон і вікон зі спалахом; NaN, якщо однієї групи немає.
+
+    Не залежить від порога, тому саме це порівняння чесне: фактичні FPR детекторів різні,
+    і «однаковий recall» у них не означає однакових умов.
+    """
+    if not attacked.any() or not surge.any():
+        return float("nan")
+    scores = detector.score(_finite_matrix(features, spec))
+    pick = attacked | surge
+    return float(roc_auc_score(attacked[pick].astype(int), scores[pick]))
+```
+
+(імпорт `from sklearn.metrics import roc_auc_score` на рівні модуля)
+
+у рядок результату додається:
+
+```python
+                                "auc_attack_vs_surge": _auc_attack_vs_surge(
+                                    features, spec, det, labels.astype(bool), surge_mask
+                                ),
+```
+
+де `labels` — маска атакованих вікон конфігурації (її повертає `inject_many` через
+`feature_table_with_injection`; якщо її там немає, беремо `features["label"].to_numpy().astype(bool)`).
+
+- [ ] **Крок 5: Спалах на наявні сервери**
+
+У `src/specad/injection.py` підпис і кінець `surge_addresses`:
+
+```python
+def surge_addresses(
+    cfg: SurgeConfig, exclude: set[int], targets: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси клієнтів спалаху й серверів, на які він розподіляється.
+
+    targets задає наявні сервери фону: справжній наплив клієнтів іде саме на них, і лише
+    тоді спалах підіймає степінь наявної вершини. Без targets сервери беруться з того ж
+    діапазону, що й клієнти, і спалах утворює ліс роз'єднаних зірок — такий спалах не
+    збуджує жодної концентраційної ознаки, тож як контроль він надто слабкий.
+    """
+```
+
+У тілі: якщо `targets` задано, потрібно лише `cfg.n_clients` адрес, а сервери беруться
+`targets[: cfg.n_servers]`; інакше поведінка попередня.
+
+У `src/specad/pipeline.py` `add_benign_surges` отримує `targets: np.ndarray | None = None` і передає
+його в `surge_addresses`.
+
+- [ ] **Крок 6: Розмір спалаху за кількістю ботів і цілі з фону**
+
+У `sensitivity_table` спалахи створюються для кожного значення сітки окремо, а цілями стають
+найнавантаженіші вершини фону:
+
+```python
+    def busiest_nodes(count: int) -> np.ndarray:
+        degrees = pd.concat([edges["ip_a"], edges["ip_b"]]).value_counts()
+        return degrees.index.to_numpy()[:count].astype(np.uint32)
+```
+
+і далі, замість одного спалаху на всю таблицю, спалах будується в циклі по `n_bots` разом із
+конфігурацією атаки (той самий масштаб: `n_clients=n_bots`, `n_servers=max(1, n_bots // 20)`).
+
+- [ ] **Крок 7: CLI**
+
+```python
+    ap.add_argument("--surge-servers", type=int, default=0, help="скільки серверів фону приймають спалах (0 — n_bots // 20)")
+    ap.add_argument("--surge-packets", type=int, default=3, help="пакетів на клієнта у спалаху")
+```
+
+передаються в `sensitivity_table` як `surge_servers=args.surge_servers`, `surge_packets=args.surge_packets`.
+
+- [ ] **Крок 8: Специфікація**
+
+У розділі 4.4 додається:
+
+```
+- **B4:** робастний z-score максимального степеня вершини. Для атаки-зірки це найсильніший
+  неспектральний конкурент: степінь зростає з кількістю джерел лінійно, а λ₁ — як корінь
+  (√Δ ≤ λ₁ ≤ Δ). Твердження роботи порівнюються саме з B4, бо B3 змішує степінь із розміром
+  графа і провалюється через розмір.
+```
+
+У розділі 6 опис E1 доповнюється:
+
+```
+  Головним порівнянням є `auc_attack_vs_surge` — площа під ROC для розрізнення атакованих вікон
+  і вікон із доброякісним спалахом. Вона не залежить від порога, тоді як фактичні частки хибних
+  тривог у детекторів різні, і порівнювати recall «за однакового FPR» без цього не можна.
+```
+
+- [ ] **Крок 9: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+- [ ] **Крок 10: Коміт**
+
+```bash
+git add src/specad scripts tests docs
+git commit -m "Лічильник степеня як окремий базовий метод і AUC як головне порівняння"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
