@@ -29,6 +29,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -45,40 +46,37 @@ from specad.ipaddr import ip_to_int  # noqa: E402
 
 
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
-    """Криві recall(N): стовпець на сценарій, рядок на інтенсивність.
+    """Криві recall(N): по одній панелі на кожну наявну пару (сценарій, інтенсивність).
 
-    Середнє по seed-ах зі смугою мінімум–максимум: при 20 позиціях біноміальна похибка
-    recall досягає ±11 в. п., тож одинична крива виглядала б точнішою, ніж вона є.
-    Інтенсивності розведені по рядках, а не змішані в одну криву: це різні експерименти.
+    Сітка «усі сценарії × усі інтенсивності» була б майже порожньою, бо кожен сценарій має
+    власну типову інтенсивність. У легенді стоїть фактична частка хибних тривог на
+    відкладеній частині: без неї читач порівнював би recall-и при різних FPR.
     """
-    scenarios = sorted(table["scenario"].unique())
-    ratios = sorted(table["volume_ratio"].unique())
-    fig, axes = plt.subplots(
-        len(ratios),
-        len(scenarios),
-        figsize=(5 * len(scenarios), 4 * len(ratios)),
-        squeeze=False,
-    )
-    for row, ratio in enumerate(ratios):
-        for col, scenario in enumerate(scenarios):
-            ax = axes[row][col]
-            part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
-            for detector in sorted(part["detector"].unique()):
-                sub = part[part["detector"] == detector]
-                stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
-                ax.plot(stats.index, stats["mean"], marker="o", label=detector)
-                if sub["seed"].nunique() > 1:
-                    ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
-            if len(part):
-                n_star = float(part["n_star"].iloc[0])
-                if n_star > 0:
-                    ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
-            ax.set_xscale("log")
-            ax.set_xlabel("кількість джерел N")
-            ax.set_ylabel("recall")
-            ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
-            ax.set_ylim(-0.05, 1.05)
-            ax.legend(fontsize=8)
+    conditions = sorted(table.groupby(["scenario", "volume_ratio"]).groups)
+    columns = min(len(conditions), 3) or 1
+    rows = (len(conditions) + columns - 1) // columns
+    fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 4 * rows), squeeze=False)
+    flat = [ax for row in axes for ax in row]
+    for ax, (scenario, ratio) in zip(flat, conditions):
+        part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+        for detector in sorted(part["detector"].unique()):
+            sub = part[part["detector"] == detector]
+            stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
+            fpr = float(sub["fpr_heldout"].iloc[0])
+            ax.plot(stats.index, stats["mean"], marker="o", label=f"{detector} (FPR {fpr:.1%})")
+            if sub["seed"].nunique() > 1:
+                ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
+        n_star = float(part["n_star"].iloc[0])
+        if np.isfinite(n_star) and n_star > 0:
+            ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    for ax in flat[len(conditions):]:
+        ax.set_axis_off()
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)

@@ -50,7 +50,7 @@ def test_e1_writes_metrics_and_figure(tmp_path):
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
     assert {"scenario", "n_bots", "detector", "recall", "n_star", "dt_label"} <= set(table.columns)
-    assert {"seed", "volume_ratio", "fpr_heldout", "k_from_threshold"} <= set(table.columns)
+    assert {"seed", "volume_ratio", "fpr_heldout", "fpr_all_windows", "k_effective"} <= set(table.columns)
     assert sorted(table["seed"].unique()) == [0, 1]
     # два сценарії × дві сітки N × чотири детектори × два seed-и з команди вище
     assert len(table) == 2 * 2 * 4 * 2
@@ -87,7 +87,7 @@ def test_e2_writes_metrics_for_every_detector(tmp_path):
     assert proc.returncode == 0, proc.stderr
     table = pd.read_csv(tmp_path / "metrics" / "E2.csv")
     assert table["detector"].tolist() == ["D1", "D2", "B1", "B2"]
-    assert {"precision", "recall", "f1", "fpr", "mean_delay_windows"} <= set(table.columns)
+    assert {"precision", "recall", "f1", "fpr_all_windows", "mean_delay_windows"} <= set(table.columns)
     assert (tmp_path / "figures" / "E2.pdf").exists()
     assert {"top1_accuracy", "top3_accuracy", "localized_windows"} <= set(table.columns)
     assert table["top1_accuracy"].iloc[0] == 1.0
@@ -169,3 +169,88 @@ def test_e3_figure_has_a_panel_per_scenario(tmp_path, monkeypatch):
     module.plot_e3(pd.DataFrame(rows), tmp_path / "e3.pdf")
     assert len(figures[0].axes) == 2
     assert [ax.get_title() for ax in figures[0].axes] == ["E3, сценарій S1", "E3, сценарій S2"]
+
+
+def test_e1_figure_has_no_empty_panels(tmp_path):
+    # кожен сценарій має власну типову інтенсивність, тож сітка «сценарії × інтенсивності»
+    # була б майже порожньою
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S1,S2",
+        "--n-bots-grid", "10,100",
+        "--positions", "3", "--seeds", "0", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    conditions = table.groupby(["scenario", "volume_ratio"]).ngroups
+    assert conditions == 2  # два сценарії зі своїми типовими інтенсивностями
+    assert plt.get_fignums() == []
+
+
+def load_script_module():
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_experiments.py"
+    spec = spec_from_file_location("run_experiments", script)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def e1_rows():
+    return [
+        {
+            "scenario": scenario, "volume_ratio": ratio, "detector": detector, "n_bots": n,
+            "seed": 0, "recall": 0.5, "n_star": 40.0, "fpr_heldout": fpr,
+        }
+        for scenario, ratio in (("S1", 1.0), ("S2", 0.2))
+        for detector, fpr in (("D1", 0.0125), ("B1", 0.05))
+        for n in (10, 100)
+    ]
+
+
+def test_plot_e1_draws_only_the_conditions_present_in_the_table(tmp_path, monkeypatch):
+    # перевірка самого рисунка: тест вище дивиться лише на таблицю
+    module = load_script_module()
+    figures = []
+    real_subplots = module.plt.subplots
+
+    def recording_subplots(*args, **kwargs):
+        fig, axes = real_subplots(*args, **kwargs)
+        figures.append(fig)
+        return fig, axes
+
+    monkeypatch.setattr(module.plt, "subplots", recording_subplots)
+    module.plot_e1(pd.DataFrame(e1_rows()), tmp_path / "e1.pdf")
+    visible = [ax for ax in figures[0].axes if ax.axison]
+    assert [ax.get_title() for ax in visible] == ["S1, інтенсивність ×1", "S2, інтенсивність ×0.2"]
+    assert len(figures[0].axes) == 2  # жодної порожньої панелі
+
+
+def test_plot_e1_legend_shows_the_actual_held_out_fpr(tmp_path, monkeypatch):
+    # без цього читач порівнював би recall-и, не знаючи, при якому FPR вони виміряні
+    module = load_script_module()
+    figures = []
+    real_subplots = module.plt.subplots
+
+    def recording_subplots(*args, **kwargs):
+        fig, axes = real_subplots(*args, **kwargs)
+        figures.append(fig)
+        return fig, axes
+
+    monkeypatch.setattr(module.plt, "subplots", recording_subplots)
+    module.plot_e1(pd.DataFrame(e1_rows()), tmp_path / "e1.pdf")
+    labels = [text.get_text() for text in figures[0].axes[0].get_legend().get_texts()]
+    assert "D1 (FPR 1.2%)" in labels
+    assert "B1 (FPR 5.0%)" in labels

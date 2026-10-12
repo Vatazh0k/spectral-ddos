@@ -129,3 +129,36 @@ def test_time_split_is_60_20_20_and_ordered():
     assert (train.start, train.stop) == (0, 60)
     assert (val.start, val.stop) == (60, 80)
     assert (test.start, test.stop) == (80, 100)
+
+
+def test_required_raw_z_follows_the_ewma_recursion():
+    from specad.detectors import required_raw_z
+
+    # одне вікно: s₁ = α·z + (1−α)·s₀, тож z = (поріг − (1−α)s₀)/α
+    assert np.isclose(required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=1), (2.0 - 0.7) / 0.3)
+    # довша атака вимагає меншого z: згладжування встигає піднятися
+    longer = required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=3)
+    assert longer < required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=1)
+    # і сходиться до самого порога при довгій атаці
+    assert np.isclose(required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=100), 2.0, rtol=1e-6)
+
+
+def test_required_raw_z_is_verified_against_the_detector_itself():
+    # пряма перевірка: сплеск саме такої величини перетинає поріг, а трохи менший — ні
+    from specad.detectors import required_raw_z
+
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.normal(10.0, 1.0, 400), rng.normal(0.5, 0.05, 400)])
+    det = RobustZDetector(alpha=0.3).fit(X)
+    scores = det.score(X)
+    baseline = float(np.median(scores))
+    threshold = choose_threshold(scores, 0.01)
+    need = required_raw_z(threshold, baseline, det.alpha, duration=1)
+
+    def peak_with(z: float) -> float:
+        probe = X.copy()
+        probe[200, 0] = det.center_[0] + z * det.scale_[0]
+        return float(det.score(probe)[200])
+
+    assert peak_with(need * 1.05) > threshold
+    assert peak_with(need * 0.80) < threshold

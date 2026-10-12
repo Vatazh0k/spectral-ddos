@@ -53,6 +53,11 @@ def config_for(scenario: str, n_bots: int, victim: int, **overrides) -> Injectio
 
 def bot_ips(n_bots: int, seed: int, exclude: set[int]) -> np.ndarray:
     """n_bots різних IP з 198.18.0.0/15, жодного з exclude. Відтворювано за seed."""
+    if n_bots > BOT_NET_SIZE - len(exclude):
+        raise ValueError(
+            f"потрібно {n_bots} адрес ботів, а діапазон 198.18.0.0/15 дає лише "
+            f"{BOT_NET_SIZE - len(exclude)} вільних"
+        )
     rng = np.random.default_rng(seed)
     chosen: list[int] = []
     seen: set[int] = set()

@@ -217,3 +217,10 @@ def test_positions_of_different_seeds_use_different_botnets():
 
     assert bots_in(first, 2) != bots_in(second, 1)
     assert bots_in(first, 1) != bots_in(first, 2)
+
+
+def test_bot_ips_refuses_instead_of_looping_forever():
+    # діапазон 198.18.0.0/15 має 131072 адреси; запит понад це мусить дати помилку,
+    # а не нескінченний цикл
+    with pytest.raises(ValueError, match="діапазон"):
+        bot_ips(200_000, seed=0, exclude=set())

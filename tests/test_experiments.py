@@ -2,7 +2,13 @@
 import numpy as np
 import pandas as pd
 
-from specad.detectors import MAD_SCALE, SPECTRAL_COLUMNS, VOLUME_COLUMNS, time_split
+from specad.detectors import (
+    MAD_SCALE,
+    SPECTRAL_COLUMNS,
+    VOLUME_COLUMNS,
+    alarms,
+    time_split,
+)
 from specad.experiments import (
     DETECTOR_SPECS,
     DetectorSpec,
@@ -54,7 +60,7 @@ def test_calibrated_detector_keeps_fpr_near_target_on_clean_data():
     _, _, test = time_split(len(features))
     held_out = features.iloc[test].reset_index(drop=True)
     metrics = evaluate_on(held_out, spec, det, thr)
-    assert metrics["fpr"] <= 0.05
+    assert metrics["fpr_all_windows"] <= 0.05
     assert metrics["detector"] == "D1"
     assert metrics["total_episodes"] == 0
 
@@ -106,7 +112,7 @@ def test_sensitivity_table_has_a_row_per_scenario_bots_and_detector():
         seeds=(0,),
     )
     assert len(table) == 2 * 2 * len(DETECTOR_SPECS)
-    assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr", "n_star"}
+    assert set(table.columns) >= {"scenario", "n_bots", "detector", "recall", "fpr_all_windows", "n_star"}
     strong = table[(table["scenario"] == "S1") & (table["n_bots"] == 100) & (table["detector"] == "D1")]
     assert strong["recall"].iloc[0] == 1.0
 
@@ -189,7 +195,7 @@ def test_evaluate_on_drops_excluded_windows_from_the_metrics():
     features.loc[100:109, "excluded"] = 1
     without_them = evaluate_on(features, spec, det, thr)
     assert with_them["fp"] > without_them["fp"]
-    assert without_them["fpr"] < with_them["fpr"]
+    assert without_them["fpr_all_windows"] < with_them["fpr_all_windows"]
 
 
 def test_sensitivity_table_reports_seeds_and_held_out_fpr():
@@ -207,11 +213,6 @@ def test_sensitivity_table_reports_seeds_and_held_out_fpr():
     assert sorted(table["seed"].unique()) == [0, 1]
     assert len(table) == 2 * len(DETECTOR_SPECS)
     assert (table["fpr_heldout"] <= 0.05).all()
-    # k для N* — це сам поріг D1, а не константа; на сталій фікстурі обидва дорівнюють
-    # нулю, тому порівнюємо з порогом, а не з «не 3.0»
-    clean = compute_feature_table(edges, windows)
-    _, threshold = calibrate(clean, DETECTOR_SPECS[0])
-    assert table["k_from_threshold"].iloc[0] == threshold
 
 
 def test_intensity_axis_is_swept():
@@ -237,3 +238,72 @@ def test_cost_table_takes_the_best_of_several_runs():
     assert (table["seconds"] > 0).all()
     # найкраще з трьох не може бути гіршим за одне необігріте вимірювання
     assert table["seconds"].max() < 1.0
+
+
+def test_n_star_uses_the_ewma_corrected_k_and_the_training_slice():
+    from specad.detectors import required_raw_z
+
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S1",), n_bots_grid=(50,), victim=VICTIM,
+        n_positions=3, weight="log", seeds=(0,),
+    )
+    clean = compute_feature_table(edges, windows)
+    det, threshold = calibrate(clean, DETECTOR_SPECS[0])
+    scores = det.score(clean[list(DETECTOR_SPECS[0].columns)].to_numpy(dtype=np.float64))
+    train, _, _ = time_split(len(clean))
+    expected_k = required_raw_z(
+        threshold, float(np.median(scores[train])), det.alpha, duration=1
+    )
+    assert np.isclose(table["k_effective"].iloc[0], expected_k)
+    # N* рахується з робастних оцінок саме навчальної частини
+    expected_star = detectability_threshold(
+        clean["lambda1_bin"].to_numpy()[train],
+        victim_degree=float(table["victim_degree"].iloc[0]),
+        k=expected_k,
+    )
+    assert np.isclose(table["n_star"].iloc[0], expected_star)
+
+
+def test_n_star_is_undefined_for_truncated_feature_sets():
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S1",), n_bots_grid=(50,), victim=VICTIM,
+        n_positions=3, seeds=(0,), specs=tuple(leave_one_out_specs(DETECTOR_SPECS[0])),
+    )
+    # без повного спектрального набору теоретичний поріг не визначений
+    assert table["n_star"].isna().all()
+    assert table["k_effective"].isna().all()
+
+
+def test_held_out_fpr_differs_from_the_all_window_rate_on_drifting_data():
+    # на сталій фікстурі обидві частки нульові, тож перевіряти треба на дрейфі
+    rng = np.random.default_rng(5)
+    n = 600
+    drift = np.linspace(0.0, 3.0, n)
+    features = normal_features(n)
+    for column in SPECTRAL_COLUMNS:
+        features[column] = features[column].to_numpy() + drift
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec, fpr_target=0.01)
+    metrics = evaluate_on(features, spec, det, thr)
+    _, _, held = time_split(n)
+    scores = det.score(features[list(spec.columns)].to_numpy(dtype=np.float64))
+    heldout = float(alarms(scores[held], thr).mean())
+    assert "fpr" not in metrics  # колонка перейменована, щоб її не читали як головну
+    assert metrics["fpr_all_windows"] < heldout
+
+
+def test_s4_grid_is_extended_to_5000_sources():
+    # специфікація, розділ 5.2: для S4 сітка розширюється до {5000}
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S4",), n_bots_grid=(10,), victim=VICTIM,
+        n_positions=2, seeds=(0,),
+    )
+    assert sorted(table["n_bots"].unique()) == [10, 5000]
+    other = sensitivity_table(
+        edges, windows, scenarios=("S1",), n_bots_grid=(10,), victim=VICTIM,
+        n_positions=2, seeds=(0,),
+    )
+    assert other["n_bots"].unique().tolist() == [10]  # інші сценарії сітку не розширюють

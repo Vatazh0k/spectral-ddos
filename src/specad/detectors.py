@@ -100,6 +100,23 @@ def alarms(scores: np.ndarray, threshold: float) -> np.ndarray:
     return np.asarray(scores, dtype=np.float64) > threshold
 
 
+def required_raw_z(threshold: float, baseline: float, alpha: float, duration: int) -> float:
+    """Яким мусить бути незгладжений max |z| атаки, щоб EWMA перетнув поріг за duration вікон.
+
+    Оцінка RobustZDetector — це EWMA(max |z|), тому його поріг виражений у згладжених
+    одиницях, а не в одиницях самого z. Для серії з duration однакових вікон рекурсія дає
+    s_d = z·(1 − (1 − α)^d) + s₀·(1 − α)^d, звідки й береться потрібне z.
+
+    Це достатня умова: вона гарантує перетинання. Завдяки шуму фону частина атак
+    виявляється й за меншого z, тому емпірична крива recall лежить лівіше за N*.
+    """
+    decay = (1.0 - alpha) ** max(int(duration), 1)
+    gain = 1.0 - decay
+    if gain <= 0.0:
+        return float("inf")
+    return float((threshold - baseline * decay) / gain)
+
+
 def time_split(
     n: int, train_frac: float = 0.6, val_frac: float = 0.2
 ) -> tuple[slice, slice, slice]:
