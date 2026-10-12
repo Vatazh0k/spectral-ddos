@@ -5943,6 +5943,382 @@ git commit -m "Закрито дрібні зауваження фінально
 
 ---
 
+### Задача 19: N* у правильних одиницях і порівняння при рівному FPR
+
+**Файли:**
+- Змінити: `src/specad/detectors.py` (`required_raw_z`)
+- Змінити: `src/specad/experiments.py` (k з формули EWMA, μ̂/σ̂ з навчальної частини, `fpr_all_windows`)
+- Змінити: `src/specad/injection.py` (`bot_ips` не зациклюється)
+- Змінити: `scripts/run_experiments.py` (панелі лише для наявних умов, FPR у легенді, сітка S4)
+- Змінити: `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md` (формулювання Т4 і §4.4)
+- Тест: `tests/test_detectors.py`, `tests/test_experiments.py`, `tests/test_injection.py`,
+  `tests/test_run_experiments_cli.py`
+
+**Чому.** Перевірка виправлень знайшла, що попередній «виправлений» k сам був неправильний.
+
+1. **Одиниці k.** Оцінка D1 — це `ewma(max|z|, α)`, тож поріг виражений у згладжених одиницях.
+   Взяти його як k означає порівнювати теоретичний і емпіричний пороги в різних системах:
+   заміри дали ефективний k у 1.4–2.1 раза більший за поріг, тобто ту саму величину помилки,
+   яку виправлення мало прибрати. Для EWMA потрібне z рахується точно: серія з d однакових вікон
+   дає s_d = z·(1−(1−α)^d) + s₀·(1−α)^d, звідки z = (поріг − s₀·(1−α)^d)/(1−(1−α)^d). Це достатня
+   умова (гарантоване перетинання), і в тексті роботи її треба назвати саме так: завдяки шуму фону
+   частина атак виявляється й нижче N*.
+2. **μ̂ і σ̂ бралися з усього дня**, хоча детектор навчається на перших 60 %. Тепер із тієї ж частини.
+3. **N\* не має сенсу для урізаних наборів ознак** (leave-one-out у E3), де спектрального детектора
+   в повному складі немає: там колонка стає NaN, а не підставляє константу 3.0.
+4. **Порівняння йшло при нерівному фактичному FPR.** Колонка `fpr` рахувалася по всьому
+   інжектованому дню (включно з хвостами EWMA після атак), і саме вона стояла поряд із recall.
+   Тепер вона називається `fpr_all_windows`, головною є `fpr_heldout` із відкладеної частини, і
+   фактичний FPR підписаний у легенді рисунка — читач бачить, при якому FPR порівнюються recall-и.
+5. **Рисунок E1 будував 4×4 сітку з 12 порожніх панелей**, бо кожен сценарій має власну типову
+   інтенсивність. Тепер панелі створюються лише для тих пар (сценарій, інтенсивність), які справді
+   є в таблиці.
+6. **Сітка S4 не доходила до 5000 джерел**, як вимагає специфікація, а `bot_ips` при вичерпанні
+   діапазону 198.18.0.0/15 зациклювався б замість помилки.
+
+**Інтерфейси:**
+- Віддає: `detectors.required_raw_z(threshold, baseline, alpha, duration) -> float`; колонки
+  `k_effective`, `n_star` (NaN для неспектральних наборів), `fpr_heldout`, `fpr_all_windows`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_detectors.py`:
+
+```python
+def test_required_raw_z_follows_the_ewma_recursion():
+    from specad.detectors import required_raw_z
+
+    # одне вікно: s₁ = α·z + (1−α)·s₀, тож z = (поріг − (1−α)s₀)/α
+    assert np.isclose(required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=1), (2.0 - 0.7) / 0.3)
+    # довша атака вимагає меншого z: згладжування встигає піднятися
+    longer = required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=3)
+    assert longer < required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=1)
+    # і сходиться до самого порога при довгій атаці
+    assert np.isclose(required_raw_z(2.0, baseline=1.0, alpha=0.3, duration=100), 2.0, rtol=1e-6)
+
+
+def test_required_raw_z_is_verified_against_the_detector_itself():
+    # пряма перевірка: сплеск саме такої величини перетинає поріг, а трохи менший — ні
+    from specad.detectors import required_raw_z
+
+    rng = np.random.default_rng(0)
+    X = np.column_stack([rng.normal(10.0, 1.0, 400), rng.normal(0.5, 0.05, 400)])
+    det = RobustZDetector(alpha=0.3).fit(X)
+    scores = det.score(X)
+    baseline = float(np.median(scores))
+    threshold = choose_threshold(scores, 0.01)
+    need = required_raw_z(threshold, baseline, det.alpha, duration=1)
+
+    def peak_with(z: float) -> float:
+        probe = X.copy()
+        probe[200, 0] = det.center_[0] + z * det.scale_[0]
+        return float(det.score(probe)[200])
+
+    assert peak_with(need * 1.05) > threshold
+    assert peak_with(need * 0.80) < threshold
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_n_star_uses_the_ewma_corrected_k_and_the_training_slice():
+    from specad.detectors import required_raw_z
+
+    edges, windows = background(60)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S1",), n_bots_grid=(50,), victim=VICTIM,
+        n_positions=3, weight="log", seeds=(0,),
+    )
+    clean = compute_feature_table(edges, windows)
+    det, threshold = calibrate(clean, DETECTOR_SPECS[0])
+    scores = det.score(clean[list(DETECTOR_SPECS[0].columns)].to_numpy(dtype=np.float64))
+    train, _, _ = time_split(len(clean))
+    expected_k = required_raw_z(
+        threshold, float(np.median(scores[train])), det.alpha, duration=1
+    )
+    assert np.isclose(table["k_effective"].iloc[0], expected_k)
+    # N* рахується з робастних оцінок саме навчальної частини
+    expected_star = detectability_threshold(
+        clean["lambda1_bin"].to_numpy()[train],
+        victim_degree=float(table["victim_degree"].iloc[0]),
+        k=expected_k,
+    )
+    assert np.isclose(table["n_star"].iloc[0], expected_star)
+
+
+def test_n_star_is_undefined_for_truncated_feature_sets():
+    edges, windows = background(40)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S1",), n_bots_grid=(50,), victim=VICTIM,
+        n_positions=3, seeds=(0,), specs=tuple(leave_one_out_specs(DETECTOR_SPECS[0])),
+    )
+    # без повного спектрального набору теоретичний поріг не визначений
+    assert table["n_star"].isna().all()
+    assert table["k_effective"].isna().all()
+
+
+def test_held_out_fpr_differs_from_the_all_window_rate_on_drifting_data():
+    # на сталій фікстурі обидві частки нульові, тож перевіряти треба на дрейфі
+    rng = np.random.default_rng(5)
+    n = 600
+    drift = np.linspace(0.0, 3.0, n)
+    features = normal_features(n)
+    for column in SPECTRAL_COLUMNS:
+        features[column] = features[column].to_numpy() + drift
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec, fpr_target=0.01)
+    metrics = evaluate_on(features, spec, det, thr)
+    _, _, held = time_split(n)
+    scores = det.score(features[list(spec.columns)].to_numpy(dtype=np.float64))
+    heldout = float(alarms(scores[held], thr).mean())
+    assert "fpr" not in metrics  # колонка перейменована, щоб її не читали як головну
+    assert metrics["fpr_all_windows"] < heldout
+```
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_bot_ips_refuses_instead_of_looping_forever():
+    # діапазон 198.18.0.0/15 має 131072 адреси; запит понад це мусить дати помилку,
+    # а не нескінченний цикл
+    with pytest.raises(ValueError, match="діапазон"):
+        bot_ips(200_000, seed=0, exclude=set())
+```
+
+Додати в `tests/test_run_experiments_cli.py`:
+
+```python
+def test_e1_figure_has_no_empty_panels(tmp_path):
+    # кожен сценарій має власну типову інтенсивність, тож сітка «сценарії × інтенсивності»
+    # була б майже порожньою
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S1,S2",
+        "--n-bots-grid", "10,100",
+        "--positions", "3", "--seeds", "0", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    conditions = table.groupby(["scenario", "volume_ratio"]).ngroups
+    assert conditions == 2  # два сценарії зі своїми типовими інтенсивностями
+    assert plt.get_fignums() == []
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_detectors.py tests/test_experiments.py tests/test_injection.py -q
+```
+
+Очікується: `ImportError` для `required_raw_z`, `KeyError: 'k_effective'`, наявна колонка `fpr`
+і відсутній виняток у тесті `bot_ips`.
+
+- [ ] **Крок 3: Додати `required_raw_z` у `src/specad/detectors.py`**
+
+```python
+def required_raw_z(threshold: float, baseline: float, alpha: float, duration: int) -> float:
+    """Яким мусить бути незгладжений max |z| атаки, щоб EWMA перетнув поріг за duration вікон.
+
+    Оцінка RobustZDetector — це EWMA(max |z|), тому його поріг виражений у згладжених
+    одиницях, а не в одиницях самого z. Для серії з duration однакових вікон рекурсія дає
+    s_d = z·(1 − (1 − α)^d) + s₀·(1 − α)^d, звідки й береться потрібне z.
+
+    Це достатня умова: вона гарантує перетинання. Завдяки шуму фону частина атак
+    виявляється й за меншого z, тому емпірична крива recall лежить лівіше за N*.
+    """
+    decay = (1.0 - alpha) ** max(int(duration), 1)
+    gain = 1.0 - decay
+    if gain <= 0.0:
+        return float("inf")
+    return float((threshold - baseline * decay) / gain)
+```
+
+- [ ] **Крок 4: Оновити `sensitivity_table` у `src/specad/experiments.py`**
+
+Після калібрування додати базову лінію оцінок і прибрати попереднє обчислення `k`/`n_star`
+(тепер вони залежать від тривалості атаки, тож рахуються в циклі):
+
+```python
+    train, _, held_out = time_split(len(clean))
+    heldout_fpr: dict[str, float] = {}
+    for name, (spec, det, thr) in calibrated.items():
+        scores = det.score(clean[list(spec.columns)].to_numpy(dtype=np.float64))
+        heldout_fpr[name] = float(alarms(scores[held_out], thr).mean())
+
+    spectral = [
+        spec
+        for spec in specs
+        if spec.kind == "robust_z" and tuple(spec.columns) == tuple(SPECTRAL_COLUMNS)
+    ]
+    if spectral:
+        spec_d1, det_d1, thr_d1 = calibrated[spectral[0].name]
+        d1_scores = det_d1.score(clean[list(spec_d1.columns)].to_numpy(dtype=np.float64))
+        d1_baseline = float(np.median(d1_scores[train]))
+    else:
+        det_d1 = thr_d1 = d1_baseline = None
+```
+
+а в циклі по конфігураціях, перед перебором детекторів:
+
+```python
+                    if det_d1 is not None:
+                        k_effective = required_raw_z(
+                            thr_d1, d1_baseline, det_d1.alpha, cfg.duration
+                        )
+                        n_star = detectability_threshold(
+                            clean["lambda1_bin"].to_numpy()[train],
+                            victim_degree,
+                            k=k_effective,
+                        )
+                    else:
+                        k_effective = float("nan")
+                        n_star = float("nan")
+```
+
+і в рядку результату `"k_from_threshold": k` замінюється на:
+
+```python
+                                "k_effective": k_effective,
+```
+
+Імпорт доповнюється `required_raw_z` із `.detectors`.
+
+- [ ] **Крок 5: Перейменувати частку хибних тривог у `evaluate_on`**
+
+У `window_metrics` нічого не змінюється, але `evaluate_on` перейменовує поле результату:
+
+```python
+    out = window_metrics(y_true[keep], y_pred[keep], scores[keep])
+    out["fpr_all_windows"] = out.pop("fpr")
+```
+
+з коментарем:
+
+```python
+    # «fpr» тут порахований по всьому поданому ряді, включно з хвостами EWMA після атак,
+    # тому головною метрикою хибних тривог є fpr_heldout із чистої відкладеної частини
+```
+
+- [ ] **Крок 6: `bot_ips` відмовляється замість зациклення (`src/specad/injection.py`)**
+
+На початку функції:
+
+```python
+    if n_bots > BOT_NET_SIZE - len(exclude):
+        raise ValueError(
+            f"потрібно {n_bots} адрес ботів, а діапазон 198.18.0.0/15 дає лише "
+            f"{BOT_NET_SIZE - len(exclude)} вільних"
+        )
+```
+
+- [ ] **Крок 7: Оновити `scripts/run_experiments.py`**
+
+Сітка S4 доходить до 5000 (у `sensitivity_table`, поряд із правилом для S3):
+
+```python
+        if scenario == "S3":
+            grid = (1,)  # сценарій одного джерела
+        elif scenario == "S4":
+            grid = tuple(int(x) for x in n_bots_grid) + (5000,)  # специфікація, розділ 5.2
+        else:
+            grid = tuple(int(x) for x in n_bots_grid)
+```
+
+Новий `plot_e1` — панелі лише для наявних умов, фактичний FPR у легенді:
+
+```python
+def plot_e1(table: pd.DataFrame, path: Path) -> None:
+    """Криві recall(N): по одній панелі на кожну наявну пару (сценарій, інтенсивність).
+
+    Сітка «усі сценарії × усі інтенсивності» була б майже порожньою, бо кожен сценарій має
+    власну типову інтенсивність. У легенді стоїть фактична частка хибних тривог на
+    відкладеній частині: без неї читач порівнював би recall-и при різних FPR.
+    """
+    conditions = sorted(table.groupby(["scenario", "volume_ratio"]).groups)
+    columns = min(len(conditions), 3) or 1
+    rows = (len(conditions) + columns - 1) // columns
+    fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 4 * rows), squeeze=False)
+    flat = [ax for row in axes for ax in row]
+    for ax, (scenario, ratio) in zip(flat, conditions):
+        part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+        for detector in sorted(part["detector"].unique()):
+            sub = part[part["detector"] == detector]
+            stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
+            fpr = float(sub["fpr_heldout"].iloc[0])
+            ax.plot(stats.index, stats["mean"], marker="o", label=f"{detector} (FPR {fpr:.1%})")
+            if sub["seed"].nunique() > 1:
+                ax.fill_between(stats.index, stats["min"], stats["max"], alpha=0.15)
+        n_star = float(part["n_star"].iloc[0])
+        if np.isfinite(n_star) and n_star > 0:
+            ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
+        ax.set_xscale("log")
+        ax.set_xlabel("кількість джерел N")
+        ax.set_ylabel("recall")
+        ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+        ax.set_ylim(-0.05, 1.05)
+        ax.legend(fontsize=8)
+    for ax in flat[len(conditions):]:
+        ax.set_axis_off()
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+```
+
+(до імпортів скрипта додається `import numpy as np`)
+
+- [ ] **Крок 8: Виправити формулювання в специфікації**
+
+У розділі 4.6, твердження Т4, абзац про k замінюється на:
+
+```
+  k не є довільною константою й не дорівнює порогу детектора: оцінка D1 — це EWMA(max |z|),
+  тож поріг виражений у згладжених одиницях. Потрібне незгладжене z рахується з рекурсії
+  EWMA: z = (поріг − s₀·(1 − α)^d)/(1 − (1 − α)^d), де s₀ — типова оцінка на фоні, α —
+  коефіцієнт згладжування, d — тривалість атаки у вікнах. Це достатня умова, тобто N* дає
+  гарантоване виявлення; через шум фону частина атак виявляється й лівіше за N*, і в тексті
+  роботи це треба зазначити при порівнянні з емпіричною кривою.
+```
+
+У розділі 4.4 речення про однаковий FPR замінюється на:
+
+```
+Порогування всіх базових методів — за тією самою процедурою, що й у D1/D2, тож усі методи
+налаштовані на один **цільовий** FPR. Фактичні частки хибних тривог різняться й подаються
+окремо: `fpr_heldout` на чистій відкладеній частині (головна метрика, вона ж у легенді
+рисунка E1) і `fpr_all_windows` на всьому поданому ряді, включно з хвостами згладжування
+після атак.
+```
+
+- [ ] **Крок 9: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: уся збірка проходить. Якщо `test_required_raw_z_is_verified_against_the_detector_itself`
+падає — це означає, що формула не відповідає поведінці самого детектора, і виправляти треба формулу,
+а не множники в тесті.
+
+- [ ] **Крок 10: Коміт**
+
+```bash
+git add src/specad scripts tests docs
+git commit -m "N* у правильних одиницях і фактичний FPR у порівнянні" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
