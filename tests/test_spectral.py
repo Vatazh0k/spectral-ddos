@@ -25,6 +25,18 @@ def path(n: int) -> sp.csr_matrix:
     return (A + A.T).tocsr()
 
 
+def complete_bipartite(k: int, m: int) -> sp.csr_matrix:
+    """K(k,m): перші k вершин — ліва частка, наступні m — права."""
+    rows = np.repeat(np.arange(k), m)
+    cols = k + np.tile(np.arange(m), k)
+    A = sp.coo_matrix((np.ones(k * m), (rows, cols)), shape=(k + m, k + m))
+    return (A + A.T).tocsr()
+
+
+def max_degree_of(A: sp.csr_matrix) -> int:
+    return int(A.getnnz(axis=1).max())
+
+
 def test_star_lambda1_is_sqrt_n():
     for n in (3, 10, 400):
         lam1, _ = spectral.principal_eigenpair(star(n))
@@ -123,3 +135,57 @@ def test_top_eigenpairs_returns_values_and_vectors_consistently():
     assert np.isclose(np.linalg.norm(vecs[:, 0]), 1.0)
     # вектор справді власний: A v = λ v
     assert np.allclose(A @ vecs[:, 0], vals[0] * vecs[:, 0], atol=1e-6)
+
+
+def test_theorem_t2_complete_bipartite_spectrum():
+    # λ₁(K(k,m)) = √(km); зокрема λ₁(K(k,k)) = k
+    for k, m in ((5, 5), (12, 12), (3, 27), (40, 10)):
+        lam1, _ = spectral.principal_eigenpair(complete_bipartite(k, m))
+        assert np.isclose(lam1, np.sqrt(k * m), rtol=1e-6), (k, m)
+
+
+def test_theorem_t5_block_is_invisible_to_the_degree_counter_inside_the_window():
+    # Т5: для блоку K(k,k), вершинно незалежного від фону, максимальний степінь не
+    # змінюється при k <= Δ, а λ₁ зростає рівно до k при k > λ₁ фону. Отже в
+    # напівінтервалі (λ₁, Δ] блок видно лише спектрально.
+    background = star(17)  # Δ = 17, λ₁ = √17 ≈ 4.123
+    lam_bg, _ = spectral.principal_eigenpair(background)
+    deg_bg = max_degree_of(background)
+    assert deg_bg == 17 and np.isclose(lam_bg, np.sqrt(17), rtol=1e-6)
+
+    for k in (5, 12, 17):  # усе вікно (λ₁, Δ]
+        union = sp.block_diag([background, complete_bipartite(k, k)]).tocsr()
+        assert max_degree_of(union) == deg_bg, k  # лічильник степеня сліпий
+        lam1, _ = spectral.principal_eigenpair(union)
+        assert np.isclose(lam1, k, rtol=1e-6), k  # а спектр бачить рівно k
+
+
+def test_theorem_t5_boundaries_of_the_window():
+    background = star(17)
+    lam_bg, _ = spectral.principal_eigenpair(background)
+    # нижче вікна (k <= λ₁): не видно нічим
+    low = sp.block_diag([background, complete_bipartite(4, 4)]).tocsr()
+    assert max_degree_of(low) == 17
+    assert np.isclose(spectral.principal_eigenpair(low)[0], lam_bg, rtol=1e-6)
+    # вище вікна (k > Δ): видно й за степенем
+    high = sp.block_diag([background, complete_bipartite(20, 20)]).tocsr()
+    assert max_degree_of(high) == 20
+    assert np.isclose(spectral.principal_eigenpair(high)[0], 20.0, rtol=1e-6)
+
+
+def test_theorem_t6_star_gain_is_linear_in_degree_and_square_root_in_lambda1():
+    # Т6: приріст степеня лінійний за N, приріст λ₁ не перевищує √N (нерівність Вейля),
+    # тож відношення приростів розбігається і на зірці перемагає лічильник степеня
+    background = star(17)
+    lam_bg, _ = spectral.principal_eigenpair(background)
+    deg_bg = max_degree_of(background)
+    previous_ratio = 0.0
+    for n_leaves in (100, 1000, 10_000):
+        union = sp.block_diag([background, star(n_leaves)]).tocsr()
+        degree_gain = max_degree_of(union) - deg_bg
+        lambda_gain = spectral.principal_eigenpair(union)[0] - lam_bg
+        assert lambda_gain <= np.sqrt(n_leaves) + 1e-6, n_leaves  # межа Вейля
+        assert degree_gain >= 0.8 * n_leaves, n_leaves  # приріст степеня лінійний
+        ratio = degree_gain / lambda_gain
+        assert ratio > previous_ratio, n_leaves  # відношення зростає
+        previous_ratio = ratio
