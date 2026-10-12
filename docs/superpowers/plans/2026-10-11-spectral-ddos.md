@@ -6674,6 +6674,401 @@ git commit -m "Тести захищають робочий шлях, додан
 
 ---
 
+### Задача 21: доброякісні спалахи як вирішальний експеримент
+
+**Файли:**
+- Змінити: `src/specad/injection.py` (`SurgeConfig`, `surge_frame`)
+- Змінити: `src/specad/pipeline.py` (`add_benign_surges`)
+- Змінити: `src/specad/experiments.py` (`sensitivity_table`: частка хибних тривог на спалахах)
+- Змінити: `scripts/run_experiments.py` (`--surges`, рисунок «recall проти хибних тривог»)
+- Змінити: `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md` (уточнене твердження новизни)
+- Тест: `tests/test_injection.py`, `tests/test_pipeline.py`, `tests/test_experiments.py`,
+  `tests/test_run_experiments_cli.py`
+
+**Чому.** Діагностичний замір задачі 20 показав, що на сценарії S2 максимальний степінь сам по собі
+дає recall 0.917, λ₁ сама — 0.117, а структурний базовий метод B3 не гірший за спектральний D1 на
+будь-якому N. Причина неусувна й випливає з самої теореми Т1: атака-зірка додає жертві N до степеня
+лінійно, тоді як λ₁ зростає як √(Δ+N), а √Δ ≤ λ₁ ≤ Δ означає, що для чистої зірки спектральна
+ознака не може бути чутливішою за степінь.
+
+Отже сценарії S1–S4 — усі атаки на одну жертву — не можуть показати переваги спектра, бо її там
+немає. Справжній зміст спектрального підходу інший: **λ₁ міряє концентрацію, а лічильники міряють
+обсяг**. Тому перевага мусить з'являтися не на самій атаці, а на її відрізненні від доброякісного
+спалаху трафіку: наплив клієнтів додає стільки ж вершин і ребер, але без концентрації на одній
+вершині. Лічильники спрацюють на обох, спектральні ознаки — лише на атаці.
+
+Тому в фон додаються доброякісні спалахи (flash crowd) із міткою 0, і для кожного детектора
+міряється не лише recall на атаках, а й частка хибних тривог саме на цих спалахах. Уточнене
+твердження, яке після цього можна перевірити: *за однакового recall на атаках спектральні ознаки
+дають менше хибних тривог на доброякісних спалахах, ніж лічильники обсягу й степеня*.
+
+Обидва результати придатні для роботи. Якщо спектр виграє — твердження новизни стає точним. Якщо
+ні — це чесний негативний результат із математичним поясненням, і він сильніший за неперевірене
+припущення.
+
+**Інтерфейси:**
+- Віддає: `injection.SurgeConfig(n_clients, n_servers, packets_per_client, bytes_per_packet, seed)`;
+  `injection.surge_frame(cfg, wid, win_start_ts, clients, servers) -> pd.DataFrame`;
+  `pipeline.add_benign_surges(edges, windows, cfg, positions) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]`
+  (третє значення — маска вікон зі спалахом); колонку `surge_alarm_rate` у таблиці E1.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_surge_adds_many_nodes_without_concentrating_them():
+    # доброякісний спалах мусить додавати обсяг і вершини, але не хаб: саме цим він
+    # відрізняється від атаки, і саме це має розрізняти спектр
+    from specad.injection import SurgeConfig, surge_frame
+    from specad.features import window_features
+
+    cfg = SurgeConfig(n_clients=300, n_servers=30, packets_per_client=4)
+    clients = np.array([ip_to_int(f"172.16.{i // 256}.{i % 256}") for i in range(300)], dtype=np.uint32)
+    servers = np.array([ip_to_int(f"10.1.0.{i + 1}") for i in range(30)], dtype=np.uint32)
+    frame = surge_frame(cfg, wid=0, win_start_ts=1000.0, clients=clients, servers=servers)
+    assert len(frame) == 300
+    assert (frame["ip_a"] < frame["ip_b"]).all()
+
+    surge = window_features(frame)
+    star = window_features(
+        pd.DataFrame(
+            {
+                "ip_a": np.minimum(clients, np.uint32(VICTIM)),
+                "ip_b": np.maximum(clients, np.uint32(VICTIM)),
+                "packets": np.full(300, 4, dtype=np.int32),
+            }
+        )
+    )
+    # однакова кількість ребер, різна концентрація
+    assert surge["n_edges"] == star["n_edges"] == 300
+    assert surge["max_degree"] < 0.2 * star["max_degree"]
+    assert surge["lambda1_bin"] < 0.4 * star["lambda1_bin"]
+    assert surge["ipr_v1"] < 0.5 * star["ipr_v1"]
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_benign_surges_are_added_without_labels():
+    from specad.injection import SurgeConfig
+    from specad.pipeline import add_benign_surges
+
+    edges, windows = background(20)
+    cfg = SurgeConfig(n_clients=100, n_servers=10, packets_per_client=3)
+    out_edges, out_windows, surge_mask = add_benign_surges(edges, windows, cfg, positions=[4, 11])
+    assert surge_mask.sum() == 2 and surge_mask.dtype == np.bool_
+    assert out_windows.loc[4, "packets"] > windows.loc[4, "packets"]
+    assert out_windows.loc[5, "packets"] == windows.loc[5, "packets"]
+    # спалах не є атакою: мітки лишаються нульовими
+    table = compute_feature_table(out_edges, out_windows)
+    assert table["label"].sum() == 0
+    assert table.loc[4, "n_edges"] > table.loc[5, "n_edges"]
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_sensitivity_table_reports_false_alarms_on_benign_surges():
+    edges, windows = background(80)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(100,), victim=VICTIM,
+        n_positions=4, seeds=(0,), n_surges=6,
+    )
+    assert "surge_alarm_rate" in table.columns
+    assert (table["surge_alarm_rate"] >= 0.0).all() and (table["surge_alarm_rate"] <= 1.0).all()
+    # спалахи не повинні потрапляти в розмітку атак
+    assert "surge_windows" in table.columns and table["surge_windows"].iloc[0] == 6
+```
+
+Додати в `tests/test_run_experiments_cli.py`:
+
+```python
+def test_e1_reports_benign_surge_false_alarms(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S2", "--n-bots-grid", "50",
+        "--positions", "3", "--seeds", "0", "--surges", "4", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    assert table["surge_windows"].unique().tolist() == [4]
+    assert (tmp_path / "figures" / "E1_w30.pdf").exists()
+    assert (tmp_path / "figures" / "E1_w30_tradeoff.pdf").exists()
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: `ImportError` для `SurgeConfig`, `add_benign_surges`, `KeyError: 'surge_alarm_rate'`
+і відсутній файл `E1_w30_tradeoff.pdf`.
+
+- [ ] **Крок 3: Додати генератор спалаху в `src/specad/injection.py`**
+
+```python
+SURGE_CLIENT_NET = ip_to_int("172.16.0.0")
+SURGE_CLIENT_SIZE = 1 << 16
+"""Адреси доброякісних клієнтів: 172.16.0.0/16, окремо від діапазону ботів."""
+
+
+@dataclass(frozen=True)
+class SurgeConfig:
+    """Доброякісний спалах трафіку: багато клієнтів до багатьох серверів, без хаба."""
+
+    n_clients: int
+    n_servers: int
+    packets_per_client: int = 3
+    bytes_per_packet: int = 500
+    seed: int = 0
+
+
+def surge_frame(
+    cfg: SurgeConfig, wid: int, win_start_ts: float, clients: np.ndarray, servers: np.ndarray
+) -> pd.DataFrame:
+    """Ребра спалаху: кожен клієнт до одного з серверів, по колу.
+
+    Розподіл по серверах рівномірний, тому жодна вершина не стає хабом: спалах додає
+    стільки ж вершин і ребер, як атака тієї самої сили, але без концентрації. Саме цю
+    різницю й мусять розрізняти спектральні ознаки, на відміну від лічильників обсягу.
+    """
+    targets = servers[np.arange(len(clients)) % len(servers)]
+    a = np.minimum(clients, targets).astype(np.uint32)
+    b = np.maximum(clients, targets).astype(np.uint32)
+    return pd.DataFrame(
+        {
+            "window_id": np.full(len(clients), wid, dtype=np.int32),
+            "win_start_ts": np.full(len(clients), win_start_ts, dtype=np.float64),
+            "ip_a": a,
+            "ip_b": b,
+            "packets": np.full(len(clients), cfg.packets_per_client, dtype=np.int32),
+            "bytes": np.full(
+                len(clients), cfg.packets_per_client * cfg.bytes_per_packet, dtype=np.int64
+            ),
+        }
+    )
+
+
+def surge_addresses(cfg: SurgeConfig, exclude: set[int]) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси клієнтів спалаху й серверів, на які він розподіляється."""
+    rng = np.random.default_rng(cfg.seed)
+    picked: list[int] = []
+    seen: set[int] = set()
+    while len(picked) < cfg.n_clients + cfg.n_servers:
+        batch = SURGE_CLIENT_NET + rng.integers(0, SURGE_CLIENT_SIZE, size=cfg.n_clients)
+        for ip in batch.tolist():
+            if ip in seen or ip in exclude:
+                continue
+            seen.add(ip)
+            picked.append(ip)
+            if len(picked) == cfg.n_clients + cfg.n_servers:
+                break
+    addresses = np.array(picked, dtype=np.uint32)
+    return addresses[: cfg.n_clients], addresses[cfg.n_clients :]
+```
+
+- [ ] **Крок 4: Додати `add_benign_surges` у `src/specad/pipeline.py`**
+
+```python
+def add_benign_surges(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: SurgeConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Доброякісні спалахи у вказаних вікнах: ребра, оновлені підсумки й маска вікон.
+
+    Мітки атак не ставляться: спалах — це нормальний трафік. Маска потрібна, щоб
+    порахувати частку хибних тривог саме на цих вікнах — це і є вирішальне порівняння
+    спектральних ознак із лічильниками обсягу.
+    """
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    out_windows = windows.copy()
+    surge_mask = np.zeros(len(windows), dtype=bool)
+    frames = [edges]
+    for i, start in enumerate(positions):
+        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+        clients, servers = surge_addresses(cfg_i, exclude)
+        exclude |= set(int(ip) for ip in clients) | set(int(ip) for ip in servers)
+        wid = int(start)
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
+        frames.append(surge_frame(cfg_i, wid, ts_by_window[wid], clients, servers))
+        row = out_windows.index[id_to_row[wid]]
+        added = cfg_i.n_clients * cfg_i.packets_per_client
+        out_windows.loc[row, "packets"] += added
+        out_windows.loc[row, "bytes"] += added * cfg_i.bytes_per_packet
+        out_windows.loc[row, "entropy_src"] = np.nan
+        out_windows.loc[row, "entropy_dst"] = np.nan
+        surge_mask[id_to_row[wid]] = True
+
+    out_edges = pd.concat(frames, ignore_index=True).sort_values(
+        ["window_id", "ip_a", "ip_b"], ignore_index=True
+    )
+    for row_index in np.flatnonzero(surge_mask):
+        wid = int(windows["window_id"].iloc[row_index])
+        part = out_edges[out_edges["window_id"] == wid]
+        row = out_windows.index[row_index]
+        out_windows.loc[row, "n_nodes"] = len(set(part["ip_a"]) | set(part["ip_b"]))
+        out_windows.loc[row, "n_edges"] = len(part)
+    return out_edges, out_windows, surge_mask
+```
+
+Імпорт доповнюється `SurgeConfig`, `surge_addresses`, `surge_frame` із `.injection`.
+
+- [ ] **Крок 5: Частка хибних тривог на спалахах у `sensitivity_table`**
+
+Підпис отримує `n_surges: int = 0` і `surge_clients: int = 0` (0 означає «масштабувати за атакою»),
+а перед перебором конфігурацій спалахи додаються до оцінюваного дня:
+
+```python
+    surge_mask = np.zeros(len(windows), dtype=bool)
+    surge_edges, surge_windows = edges, windows
+    if n_surges:
+        surge_cfg = SurgeConfig(
+            n_clients=surge_clients or max(int(x) for x in n_bots_grid),
+            n_servers=max(2, (surge_clients or max(int(x) for x in n_bots_grid)) // 10),
+        )
+        surge_positions = choose_start_windows(windows, n_surges, 1, 7919)
+        surge_edges, surge_windows, surge_mask = add_benign_surges(
+            edges, windows, surge_cfg, surge_positions
+        )
+```
+
+Далі ознаки конфігурацій рахуються від дня зі спалахами (`surge_edges`, `surge_windows`), а чиста
+таблиця для калібрування лишається без них — спалахи є нормальним трафіком, але детектор не має
+вчитися на них як на типовому фоні:
+
+```python
+    clean = compute_feature_table(edges, windows, weight=weight)
+    evaluated_clean = compute_feature_table(surge_edges, surge_windows, weight=weight)
+```
+
+і в циклі `feature_table_with_injection(evaluated_clean, surge_edges, surge_windows, cfg, positions, weight=weight)`.
+
+У рядок результату додається:
+
+```python
+                                "surge_windows": int(surge_mask.sum()),
+                                "surge_alarm_rate": _alarm_rate_on(
+                                    features, spec, det, thr, surge_mask
+                                ),
+```
+
+де помічник:
+
+```python
+def _alarm_rate_on(
+    features: pd.DataFrame, spec: DetectorSpec, detector, threshold: float, mask: np.ndarray
+) -> float:
+    """Частка тривог на вікнах маски; NaN, якщо маска порожня.
+
+    Оцінки рахуються на всьому ряді (EWMA причинне), і лише потім беруться вікна маски.
+    """
+    if not mask.any():
+        return float("nan")
+    scores = detector.score(_finite_matrix(features, spec))
+    return float(alarms(scores[mask], threshold).mean())
+```
+
+- [ ] **Крок 6: CLI і рисунок компромісу в `scripts/run_experiments.py`**
+
+Новий аргумент:
+
+```python
+    ap.add_argument(
+        "--surges",
+        type=int,
+        default=0,
+        help="скільком вікнам додати доброякісний спалах (flash crowd) для порівняння "
+        "спектральних ознак із лічильниками обсягу",
+    )
+```
+
+передається як `n_surges=args.surges` у виклики `sensitivity_table`, а після основного рисунка
+E1 малюється другий — компроміс:
+
+```python
+def plot_tradeoff(table: pd.DataFrame, path: Path) -> None:
+    """Recall на атаках проти частки хибних тривог на доброякісних спалахах.
+
+    Це і є вирішальне порівняння: лічильники обсягу й степеня реагують і на атаку, і на
+    наплив клієнтів, а спектральні ознаки мусять відрізняти концентрацію від обсягу. Точка
+    ближче до лівого верхнього кута краща.
+    """
+    if "surge_alarm_rate" not in table.columns or table["surge_alarm_rate"].isna().all():
+        return
+    fig, ax = plt.subplots(figsize=(6, 5))
+    for detector in sorted(table["detector"].unique()):
+        part = table[table["detector"] == detector]
+        stats = part.groupby("n_bots")[["recall", "surge_alarm_rate"]].mean().sort_index()
+        ax.plot(stats["surge_alarm_rate"], stats["recall"], marker="o", label=detector)
+        for n_bots, row in stats.iterrows():
+            ax.annotate(f"N={n_bots}", (row["surge_alarm_rate"], row["recall"]), fontsize=7)
+    ax.set_xlabel("хибні тривоги на доброякісних спалахах")
+    ax.set_ylabel("recall на атаках")
+    ax.set_title("Концентрація проти обсягу")
+    ax.set_xlim(-0.05, 1.05)
+    ax.set_ylim(-0.05, 1.05)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+```
+
+викликається після основного:
+
+```python
+    if args.experiment == "E1":
+        plot_tradeoff(table, figures_dir / f"E1{suffix}_tradeoff.pdf")
+```
+
+- [ ] **Крок 7: Уточнити твердження в специфікації**
+
+У розділі 3, перший пункт наукової новизни, замінюється на:
+
+```
+  1. набір спектральних ознак вікна, який відрізняє концентрацію взаємодії від її обсягу:
+     за однакового recall на атаках він дає меншу частку хибних тривог на доброякісних
+     спалахах трафіку, ніж лічильники обсягу й степеня. Саме це твердження перевіряється
+     в E1, бо на самій лише атаці-зірці спектральна ознака не може бути чутливішою за
+     максимальний степінь: √Δ ≤ λ₁ ≤ Δ, і зірка додає степеню N лінійно, а λ₁ — як √N.
+```
+
+У розділі 6, в описі E1, додається:
+
+```
+  У фон додаються доброякісні спалахи (flash crowd): багато нових клієнтів до багатьох
+  серверів, без концентрації, із міткою 0. Для кожного детектора подається частка хибних
+  тривог саме на цих вікнах разом із recall на атаках, і окремий рисунок показує цей
+  компроміс. Без такого контролю порівняння зі структурними лічильниками не має сенсу.
+```
+
+- [ ] **Крок 8: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+- [ ] **Крок 9: Коміт**
+
+```bash
+git add src/specad scripts tests docs
+git commit -m "Доброякісні спалахи як контроль у E1"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
