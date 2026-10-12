@@ -7794,128 +7794,21 @@ def _patched_block_table(
 
 - [ ] **Крок 4: Реалізувати `scripts/make_report.py`**
 
-```python
-#!/usr/bin/env python3
-"""Збирає таблиці розділу 4 з CSV експериментів.
+Авторитетна версія — сам файл `scripts/make_report.py`: під час реалізації він суттєво розійшовся
+з початковим начерком, і копія тут лише вводила б в оману. Вимоги, яким він мусить відповідати (усі покриті
+тестами з кроку 1 і додатковими):
 
-Кожна таблиця підписана файлом, з якого взята, щоб будь-яке число в роботі можна було
-прослідкувати до джерела. Відсутній експеримент не вигадується: у звіті так і написано.
-
-Приклад:
-    .venv/bin/python scripts/make_report.py --metrics-dir results/metrics --out docs/results/chapter4.md
-"""
-
-from __future__ import annotations
-
-import argparse
-from pathlib import Path
-
-import pandas as pd
-
-
-def read_experiment(metrics_dir: Path, prefix: str) -> tuple[pd.DataFrame | None, str]:
-    """Перший CSV, що починається з prefix; повертає (таблиця, назва файлу)."""
-    matches = sorted(metrics_dir.glob(f"{prefix}*.csv"))
-    if not matches:
-        return None, ""
-    return pd.read_csv(matches[0]), matches[0].name
-
-
-def markdown_table(frame: pd.DataFrame, floats: str = "{:.3f}") -> str:
-    shown = frame.copy()
-    for column in shown.columns:
-        if pd.api.types.is_float_dtype(shown[column]):
-            shown[column] = shown[column].map(lambda value: floats.format(value))
-    header = "| " + " | ".join(str(c) for c in shown.columns) + " |"
-    rule = "|" + "|".join("---" for _ in shown.columns) + "|"
-    rows = [
-        "| " + " | ".join(str(value) for value in record) + " |"
-        for record in shown.itertuples(index=False)
-    ]
-    return "\n".join([header, rule, *rows])
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="таблиці розділу 4 з результатів експериментів")
-    ap.add_argument("--metrics-dir", default="results/metrics")
-    ap.add_argument("--out", default="docs/results/chapter4.md")
-    args = ap.parse_args()
-
-    metrics_dir = Path(args.metrics_dir)
-    parts: list[str] = ["# Таблиці до розділу 4", ""]
-
-    e1, e1_name = read_experiment(metrics_dir, "E1")
-    parts += ["## Головне порівняння: D1 проти B4", ""]
-    if e1 is None:
-        parts += ["Результатів E1 у `" + str(metrics_dir) + "` немає — експеримент ще не прогнано.", ""]
-    else:
-        parts += [f"Джерело: `{e1_name}`.", ""]
-        main_cols = ["scenario", "detector", "auc_attack_vs_surge", "recall", "fpr_heldout"]
-        available = [c for c in main_cols if c in e1.columns]
-        summary = (
-            e1[e1["detector"].isin(["D1", "B4"])][available]
-            .groupby([c for c in ("scenario", "detector") if c in available], as_index=False)
-            .mean(numeric_only=True)
-        )
-        parts += [markdown_table(summary), ""]
-        if {"scenario", "n_bots", "detector", "recall"} <= set(e1.columns):
-            parts += ["### Крива recall за кількістю джерел", ""]
-            curve = (
-                e1.groupby(["scenario", "n_bots", "detector"], as_index=False)["recall"]
-                .agg(["mean", "min", "max"])
-                .reset_index()
-            )
-            parts += [markdown_table(curve), ""]
-        if {"n_star", "scenario"} <= set(e1.columns):
-            parts += ["### Теоретичний поріг N*", ""]
-            star = e1.groupby("scenario", as_index=False)[
-                [c for c in ("n_star", "k_effective", "victim_degree") if c in e1.columns]
-            ].first()
-            parts += [markdown_table(star), ""]
-
-    for prefix, title in (("E2", "Реальні атаки"), ("E3", "Абляції"), ("E4", "Вартість вікна")):
-        table, name = read_experiment(metrics_dir, prefix)
-        parts += [f"## {title} ({prefix})", ""]
-        if table is None:
-            parts += [f"Результатів {prefix} немає — експеримент ще не прогнано.", ""]
-            continue
-        parts += [f"Джерело: `{name}`.", ""]
-        if prefix == "E4":
-            cost = table[[c for c in ("n_nodes", "n_edges", "seconds") if c in table.columns]]
-            parts += [markdown_table(cost.describe().reset_index(), "{:.4f}"), ""]
-        elif prefix == "E3" and {"ablation", "detector", "recall"} <= set(table.columns):
-            parts += [
-                markdown_table(
-                    table.groupby(["ablation", "detector"], as_index=False)["recall"].mean()
-                ),
-                "",
-            ]
-        else:
-            columns = [
-                c
-                for c in (
-                    "detector",
-                    "precision",
-                    "recall",
-                    "f1",
-                    "fpr_all_windows",
-                    "mean_delay_windows",
-                    "top1_accuracy",
-                    "top3_accuracy",
-                )
-                if c in table.columns
-            ]
-            parts += [markdown_table(table[columns]), ""]
-
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(parts))
-    print(f"готово: {out}")
-
-
-if __name__ == "__main__":
-    main()
-```
+- кожна таблиця має рядок `Джерело:` з шляхом файлу відносно `--metrics-dir` і кількістю рядків;
+- кожна таблиця оголошує потрібні колонки; якщо якоїсь бракує, замість таблиці стоїть рядок із
+  переліком відсутніх колонок, а не виняток;
+- відсутній експеримент, порожній або нечитний файл, відсутній каталог — усе це описується в звіті
+  словами, і жодне число не вигадується;
+- шукаються **усі** відповідні файли рекурсивно, а не перший: прогони для Δt = 10, 30, 60 і для
+  різних днів лежать поряд і в підкаталогах, тож `E1_w10.csv` не має підмінювати `E1_w30.csv`;
+- сценарії ніколи не усереднюються між собою (те саме правило, що й у рисунках), а `volume_ratio`
+  стає ключем групування, якщо в якомусь сценарії його значень більше одного;
+- NaN друкується як «—», а не як «nan»;
+- для E4 подається зведення з рядком у мілісекундах, бо саме в них вартість вікна цитується в тексті.
 
 - [ ] **Крок 5: Запустити тести**
 
