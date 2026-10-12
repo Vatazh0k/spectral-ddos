@@ -6319,6 +6319,361 @@ git commit -m "N* у правильних одиницях і фактичний
 
 ---
 
+### Задача 20: захистити виправлення тестами й додати структурний базовий метод
+
+**Файли:**
+- Змінити: `src/specad/injection.py` (`inject` делегує спільній логіці)
+- Змінити: `src/specad/pipeline.py` (спільний помічник, перевірка скінченності)
+- Змінити: `src/specad/features.py`, `src/specad/graph.py` (ознака `max_degree`)
+- Змінити: `src/specad/detectors.py` (`STRUCTURE_COLUMNS`), `src/specad/experiments.py` (детектор B3)
+- Змінити: `scripts/compute_features.py` (перевірка Δt, реальні пакети на бота)
+- Змінити: `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md` (формулювання N*, B3, §7)
+- Тест: `tests/test_injection.py`, `tests/test_pipeline.py`, `tests/test_features.py`,
+  `tests/test_experiments.py`, `tests/test_run_experiments_cli.py`
+
+**Чому.** Остання порція зауважень перевірки, і одне з них концептуальне.
+
+1. **Виправлення критичного дефекту захищене лише в мертвому коді.** Робочий шлях — це
+   `pipeline.inject_many`, а тести оновлення підсумків вікон перевіряють `injection.inject`, якого
+   робочий код не викликає. Мутації `inject_many` (прибрати оновлення пакетів, байтів, NaN-ування
+   ентропій) лишали всі 157 тестів зеленими. Тепер обидві функції йдуть через спільний помічник, а
+   тести перевіряють саме `inject_many`, плюс з'являється перевірка їхньої взаємної рівності.
+2. **N\* не є «гарантованим виявленням».** Заміри: при N ≈ N* recall дорівнює 0.62, і лише при
+   ≈1.5·N* доходить до 1.0. Формула бере медіанну базову оцінку й медіанний степінь жертви, тож
+   приблизно для половини вікон умови гірші за медіанні. Це треба назвати як є: N* — поріг для
+   типових (медіанних) умов фону, а не гарантія.
+3. **Немає структурного базового методу.** Оскільки √Δ ≤ λ₁ ≤ Δ, найприродніший конкурент
+   спектральної ознаки — проста міра розміру графа: кількість вершин, ребер і максимальний степінь.
+   Без такого порівняння твердження «спектр дає більше, ніж підрахунок вершин і ребер» не перевірене,
+   і рецензент на захисті спитає про це першим. Додається базовий метод B3.
+4. **NaN міг би отруїти детектор назавжди:** EWMA переносить NaN уперед, тож одне нескінченне
+   значення в матриці ознак зіпсувало б усі подальші оцінки. Зараз у робочих наборах колонок NaN не
+   буває (вони тільки в `entropy_src`/`entropy_dst`), але це тримається на домовленості — тепер
+   перевіряється явно.
+5. **Маска локалізації не захищена:** прибрати з неї умову тривоги — і всі тести зелені.
+6. **Записаний Δt не перевірявся проти даних:** файл із вікнами по 60 с, прогнаний із типовим
+   `--dt 30`, записував у таблицю `dt = 30.0`. Тепер розбіжність із фактичним кроком вікон — помилка.
+7. **Записувалася замовлена інтенсивність, а не досягнута:** при великому N межа «щонайменше один
+   пакет на бота» робить різні `volume_ratio` однаковими за фактом. Тепер у таблиці є ще й
+   `packets_per_bot`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+У `tests/test_injection.py` перенацілити два тести з `inject` на `inject_many` (замінити виклики
+`inject(edges_df, windows, cfg, start_window=3, median_packets=100.0)` на
+`inject_many(edges_df, windows, cfg, [3])`, яка повертає три значення) і додати:
+
+```python
+def test_inject_many_equals_calling_inject_per_position():
+    # робочий шлях — inject_many; ця перевірка не дає їм розійтися
+    from specad.injection import position_seed
+    from specad.pipeline import inject_many
+
+    edges_df = background()
+    windows = windows_for(background())
+    cfg = config_for("S1", n_bots=15, victim=VICTIM, seed=4)
+    many_edges, many_windows, labels = inject_many(edges_df, windows, cfg, [2, 6])
+
+    step_edges, step_windows = edges_df, windows
+    for i, start in enumerate([2, 6]):
+        step_edges, step_windows = inject(
+            step_edges,
+            step_windows,
+            replace(cfg, seed=position_seed(cfg.seed, i)),
+            start_window=start,
+            median_packets=100.0,
+        )
+    pd.testing.assert_frame_equal(many_edges, step_edges)
+    pd.testing.assert_frame_equal(many_windows, step_windows)
+    assert labels.sum() == 2
+```
+
+(до імпортів файлу додається `from dataclasses import replace`)
+
+Додати в `tests/test_features.py`:
+
+```python
+def test_max_degree_is_reported_and_bounds_lambda1():
+    # √Δ ≤ λ₁ ≤ Δ — саме тому максимальний степінь є природним конкурентом λ₁
+    f = window_features(star_edges(120))
+    assert f["max_degree"] == 120
+    assert np.sqrt(f["max_degree"]) <= f["lambda1_bin"] + 1e-9
+    assert f["lambda1_bin"] <= f["max_degree"] + 1e-9
+    assert window_features(star_edges(0))["max_degree"] == 0
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_structural_baseline_is_part_of_the_comparison():
+    names = [spec.name for spec in DETECTOR_SPECS]
+    assert names == ["D1", "D2", "B1", "B2", "B3"]
+    structural = next(spec for spec in DETECTOR_SPECS if spec.name == "B3")
+    assert structural.columns == ("n_nodes", "n_edges", "max_degree")
+
+
+def test_non_finite_features_are_rejected_instead_of_poisoning_the_scores():
+    # EWMA переносить NaN уперед, тож одне значення зіпсувало б усі подальші оцінки
+    features = normal_features(200)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(features, spec)
+    broken = features.copy()
+    broken.loc[50, "lambda1_bin"] = np.nan
+    with pytest.raises(ValueError, match="скінченн"):
+        evaluate_on(broken, spec, det, thr)
+
+
+def test_localization_mask_requires_an_alarm():
+    # інакше локалізація рахувалася б і у вікнах, які детектор пропустив
+    from specad.pipeline import compute_feature_table, inject_many
+    from specad.injection import config_for
+
+    edges, windows = background(60)
+    clean = compute_feature_table(edges, windows)
+    cfg = config_for("S1", n_bots=200, victim=VICTIM)
+    attacked_edges, attacked_windows, labels = inject_many(edges, windows, cfg, positions=[40])
+    attacked = compute_feature_table(attacked_edges, attacked_windows, labels=labels)
+    spec = DETECTOR_SPECS[0]
+    det, thr = calibrate(clean, spec)
+    detected = evaluate_on(attacked, spec, det, thr, victim=VICTIM)
+    assert detected["localized_windows"] == 1
+    # з недосяжно високим порогом тривог немає, тож і локалізувати нічого
+    missed = evaluate_on(attacked, spec, det, float("inf"), victim=VICTIM)
+    assert missed["localized_windows"] == 0
+    assert np.isnan(missed["top1_accuracy"])
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_recorded_window_length_must_match_the_data(tmp_path):
+    # файл із вікнами по 60 с, прогнаний із типовим --dt 30, записував би dt = 30.0
+    edges, windows = background(6)
+    windows["win_start_ts"] = 1000.0 + 60.0 * np.arange(6)
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--out", str(tmp_path / "f.parquet"), "--dt", "30",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 2 and "--dt" in proc.stderr
+
+
+def test_realized_packets_per_bot_is_recorded(tmp_path):
+    edges, windows = background()
+    edges_path, windows_path = tmp_path / "e.parquet", tmp_path / "w.parquet"
+    out_path = tmp_path / "f.parquet"
+    edges.to_parquet(edges_path, index=False)
+    windows.to_parquet(windows_path, index=False)
+    cmd = [
+        sys.executable, str(Path("scripts/compute_features.py")),
+        "--edges", str(edges_path), "--windows", str(windows_path), "--out", str(out_path),
+        "--inject", "S2", "--n-bots", "500", "--victim", "192.168.10.50",
+        "--positions", "2", "--dt", "30",
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+    table = pd.read_parquet(out_path)
+    # 500 ботів при медіані 300 пакетів: бюджет обсягу менший за межу «один пакет на бота»
+    assert table["packets_per_bot"].iloc[0] == 1
+```
+
+У `tests/test_run_experiments_cli.py` тест E2 оновлюється на п'ять детекторів:
+
+```python
+    assert table["detector"].tolist() == ["D1", "D2", "B1", "B2", "B3"]
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: `KeyError: 'max_degree'`, список детекторів без B3, відсутні винятки в тестах
+скінченності, Δt і маски, `KeyError: 'packets_per_bot'`.
+
+- [ ] **Крок 3: Максимальний степінь у `src/specad/graph.py` і `features.py`**
+
+У `graph.py`:
+
+```python
+def max_degree(A: sp.csr_matrix) -> int:
+    """Максимальний степінь вершини графа вікна.
+
+    Природний неспектральний конкурент λ₁: для простого графа √Δ ≤ λ₁ ≤ Δ, тож порівняння
+    зі спектром без цієї величини було б неповним (базовий метод B3).
+    """
+    if A.shape[0] == 0:
+        return 0
+    return int(A.getnnz(axis=1).max())
+```
+
+У `features.py` до словника ознак додається рядок після `"n_edges"`:
+
+```python
+        "max_degree": max_degree(A_bin),
+```
+
+а імпорт стає `from .graph import build_adjacency, max_degree, node_packet_entropy`.
+
+- [ ] **Крок 4: Структурний базовий метод**
+
+У `src/specad/detectors.py`:
+
+```python
+STRUCTURE_COLUMNS = ("n_nodes", "n_edges", "max_degree")
+"""Базовий метод B3: розмір графа без спектра.
+
+Для простого графа √Δ ≤ λ₁ ≤ Δ, тому максимальний степінь — найприродніший конкурент
+спектральної ознаки. Без цього порівняння твердження «спектр дає більше, ніж підрахунок
+вершин, ребер і степенів» лишилося б неперевіреним.
+"""
+```
+
+У `src/specad/experiments.py` до `DETECTOR_SPECS` додається рядок:
+
+```python
+    DetectorSpec("B3", STRUCTURE_COLUMNS, "robust_z"),
+```
+
+(і `STRUCTURE_COLUMNS` до імпорту з `.detectors`)
+
+- [ ] **Крок 5: Перевірка скінченності в `src/specad/experiments.py`**
+
+Спільний помічник поряд із `evaluate_on`:
+
+```python
+def _finite_matrix(features: pd.DataFrame, spec: DetectorSpec) -> np.ndarray:
+    """Матриця ознак детектора з перевіркою скінченності.
+
+    EWMA переносить NaN уперед, тож одне нескінченне значення зіпсувало б усі подальші
+    оцінки, і збій виглядав би як тиха втрата чутливості, а не як помилка.
+    """
+    X = features[list(spec.columns)].to_numpy(dtype=np.float64)
+    if not np.isfinite(X).all():
+        bad = [name for i, name in enumerate(spec.columns) if not np.isfinite(X[:, i]).all()]
+        raise ValueError(f"ознаки детектора {spec.name} мусять бути скінченними; не такі: {bad}")
+    return X
+```
+
+Він використовується і в `calibrate`, і в `evaluate_on` замість прямого `to_numpy`.
+
+- [ ] **Крок 6: Спільна логіка інжекції**
+
+У `src/specad/injection.py` `inject` переписується як обгортка над спільним кроком:
+
+```python
+def inject(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    start_window: int,
+    median_packets: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Одна атака в одній позиції: зручна обгортка над тим самим кроком, що й у inject_many.
+
+    Робочий шлях — pipeline.inject_many; ця функція лишається для тестів і ручних перевірок,
+    але йде через ту саму логіку, щоб вони не могли розійтися.
+    """
+    from .pipeline import inject_many
+
+    out_edges, out_windows, _ = inject_many(edges, windows, cfg, [start_window], median_packets)
+    return out_edges, out_windows
+```
+
+а `pipeline.inject_many` отримує необов'язковий `median_packets`:
+
+```python
+def inject_many(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: InjectionConfig,
+    positions: Sequence[int],
+    median_packets: float | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+```
+
+з першим рядком тіла:
+
+```python
+    if median_packets is None:
+        median_packets = median_window_packets(windows)
+```
+
+Увага: `inject` тепер отримує ботнет за `position_seed(cfg.seed, 0)`, а не за `cfg.seed`. Тести, які
+рахували очікуваних ботів через `bot_ips(n, cfg.seed, ...)`, оновлюються на
+`bot_ips(n, position_seed(cfg.seed, 0), ...)`.
+
+- [ ] **Крок 7: Перевірки у `scripts/compute_features.py`**
+
+Після читання таблиць:
+
+```python
+    # крок вікон у даних мусить відповідати --dt: інакше в таблицю пішов би неправильний
+    # розмір вікна, а розмітка реальних атак зсунулася б на межах інтервалів
+    if len(windows) > 1:
+        step = float(np.median(np.diff(windows["win_start_ts"].to_numpy())))
+        if abs(step - args.dt) > 1e-6:
+            ap.error(f"--dt {args.dt} не відповідає крокові вікон у даних ({step})")
+```
+
+а в метадані інжекції додається фактична кількість пакетів на бота:
+
+```python
+        from specad.injection import packets_per_bot as realized_packets
+
+        meta["packets_per_bot"] = realized_packets(cfg, median_window_packets(windows))
+```
+
+(`median_window_packets` імпортується з `specad.pipeline`, а `"packets_per_bot": 0` додається до
+початкового словника `meta`; до `FEATURE_DTYPES` додається `"packets_per_bot": "int32"`)
+
+- [ ] **Крок 8: Формулювання в специфікації**
+
+У розділі 4.6 речення про достатню умову замінюється на:
+
+```
+  Це умова для типових умов фону: і базова оцінка s₀, і степінь жертви d_v беруться медіанними,
+  тож приблизно для половини вікон умови гірші. Заміри на синтетичному дні: при N ≈ N* recall
+  дорівнює 0.62, а 1.0 досягається приблизно при 1.5·N*. У тексті роботи N* подається саме так —
+  як поріг для медіанних умов, а не як гарантія виявлення.
+```
+
+У розділі 4.4 додається базовий метод:
+
+```
+- **B3:** робастний z-score структурних лічильників вікна (`n_nodes`, `n_edges`, `max_degree`).
+  Оскільки для простого графа √Δ ≤ λ₁ ≤ Δ, максимальний степінь — найприродніший конкурент
+  спектральної ознаки, і без нього порівняння було б неповним.
+```
+
+У розділі 7 перелік колонок таблиці ознак доповнюється: `max_degree`, `dt`, `tz_offset`,
+`excluded`, `seed`, `duration`, `positions`, `packets_per_bot`. Там само `lambda1_log`
+виправляється на `lambda1_w` (назва в коді), а визначення затримки в розділі 6 уточнюється:
+«середня по епізодах, у яких тривога пролунала всередині епізоду; пропущені епізоди не входять у
+середнє й рахуються окремо».
+
+- [ ] **Крок 9: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Очікується: уся збірка проходить. Якщо `test_inject_many_equals_calling_inject_per_position` падає —
+значить, функції справді розійшлися, і це саме та розбіжність, яку тест має ловити.
+
+- [ ] **Крок 10: Коміт**
+
+```bash
+git add src/specad scripts tests docs
+git commit -m "Тести захищають робочий шлях, додано структурний базовий метод" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
