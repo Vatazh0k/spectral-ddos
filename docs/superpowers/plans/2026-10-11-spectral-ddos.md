@@ -7314,6 +7314,295 @@ git commit -m "Лічильник степеня як окремий базов�
 
 ---
 
+### Задача 23: сценарій S5 — скоординована структура, якої степінь не бачить
+
+**Файли:**
+- Змінити: `src/specad/injection.py` (`BlockConfig`, `block_frame`, `block_addresses`)
+- Змінити: `src/specad/pipeline.py` (`add_coordinated_blocks`)
+- Змінити: `src/specad/experiments.py` (сценарій S5 у `sensitivity_table`)
+- Змінити: `scripts/run_experiments.py` (`--block-sides`)
+- Змінити: `docs/superpowers/specs/2026-10-11-spectral-ddos-design.md` (сценарій S5, твердження новизни)
+- Тест: `tests/test_injection.py`, `tests/test_pipeline.py`, `tests/test_experiments.py`
+
+**Чому.** Задачі 21 і 22 довели негативний результат: на атаках-зірках спектральні ознаки не дають
+нічого понад окремий лічильник максимального степеня (парна різниця AUC у межах 0.003 від нуля при
+N ≥ 40). Це не недоробка, а наслідок теореми Т1: √Δ ≤ λ₁ ≤ Δ, і зірка додає степеню N лінійно, а
+λ₁ — як √N. Отже на одновершинній формі спектр не може виграти в принципі.
+
+Але розвідувальний замір задачі 21 показав форму, де все навпаки. Щільний двочастковий блок
+k джерел × k цілей (внутрішня сітка ботнету або атака «кожне джерело по кожній цілі») має степінь
+кожної вершини рівно k. Якщо k менше за фоновий максимальний степінь, **лічильник степеня не бачить
+нічого** — у замірі recall 0.02. Водночас λ₁ повного двочасткового графа K(k,k) дорівнює k, а фоновий
+λ₁ визначається хабом із листками й становить лише ≈√Δ. У замірі фон мав степінь 32 і λ₁ 6.45, тож
+блок із k = 12 піднімав λ₁ удвічі, і спектральний детектор давав recall 1.0.
+
+Різниця суті: **λ₁ міряє щільність, а степінь — розгалуженість.** Саме це й робить спектральний
+підхід потрібним, і саме це твердження робота може захистити.
+
+Сценарій реалістичний в обох прочитаннях: скоординована група заражених хостів, що спілкуються між
+собою (C&C-мережа), і «ковровий» DDoS, коли кожен бот бʼє по кожній адресі підмережі. Обидві форми
+не мають одної жертви, тому локалізація жертви для S5 не визначена — у рядках таблиці поля
+локалізації лишаються NaN, і це правильно.
+
+**Інтерфейси:**
+- Віддає: `injection.BlockConfig(n_sources, n_targets, packets_per_edge, bytes_per_packet, seed)`;
+  `injection.block_frame(cfg, wid, win_start_ts, sources, targets)`;
+  `injection.block_addresses(cfg, exclude)`;
+  `pipeline.add_coordinated_blocks(edges, windows, cfg, positions) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]`;
+  сценарій `"S5"` у `sensitivity_table` із сіткою `block_sides` і колонкою `block_side`.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_injection.py`:
+
+```python
+def test_block_is_dense_but_not_branched():
+    # у цьому й суть сценарію: степінь кожної вершини лише k, а λ₁ повного
+    # двочасткового графа K(k,k) дорівнює k — тож спектр бачить те, чого не бачить степінь
+    from specad.features import window_features
+    from specad.injection import BlockConfig, block_addresses, block_frame
+
+    k = 12
+    cfg = BlockConfig(n_sources=k, n_targets=k)
+    sources, targets = block_addresses(cfg, exclude=set())
+    frame = block_frame(cfg, wid=0, win_start_ts=1000.0, sources=sources, targets=targets)
+    assert len(frame) == k * k
+    assert (frame["ip_a"] < frame["ip_b"]).all()
+
+    f = window_features(frame)
+    assert f["n_nodes"] == 2 * k
+    assert f["max_degree"] == k
+    assert np.isclose(f["lambda1_bin"], k, rtol=1e-6)
+    # для порівняння: зірка з такою самою кількістю ребер має величезний степінь,
+    # але меншу λ₁ — рівно навпаки
+    star = window_features(star_edges(k * k))
+    assert star["max_degree"] == k * k
+    assert star["lambda1_bin"] < f["lambda1_bin"]
+```
+
+Додати в `tests/test_pipeline.py`:
+
+```python
+def test_coordinated_blocks_are_labelled_as_attacks():
+    from specad.injection import BlockConfig
+    from specad.pipeline import add_coordinated_blocks
+
+    edges, windows = background(20)
+    cfg = BlockConfig(n_sources=8, n_targets=8)
+    out_edges, out_windows, labels = add_coordinated_blocks(edges, windows, cfg, positions=[5, 12])
+    assert labels.sum() == 2 and labels.dtype == np.int8
+    assert out_windows.loc[5, "n_edges"] == windows.loc[5, "n_edges"] + 64
+    table = compute_feature_table(out_edges, out_windows, labels=labels)
+    assert table.loc[5, "lambda1_bin"] > 3 * table.loc[6, "lambda1_bin"]
+    assert table.loc[5, "max_degree"] == 8
+```
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_spectral_detector_beats_the_degree_counter_on_coordinated_blocks():
+    # це і є твердження роботи у вигляді перевірки: на щільному блоці, степінь якого нижчий
+    # за фоновий, лічильник степеня сліпий, а спектральний детектор — ні.
+    # Якщо цей тест падає, твердження не захищається, і це результат, а не дефект тесту.
+    edges, windows = noisy_day(400)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S5",), block_sides=(12,), n_bots_grid=(12,),
+        victim=VICTIM, n_positions=8, seeds=(0, 1), n_surges=20,
+    )
+    auc = table.groupby("detector")["auc_attack_vs_surge"].mean()
+    recall = table.groupby("detector")["recall"].mean()
+    assert auc["D1"] > 0.85, f"спектральний детектор не відрізняє блок: {auc.to_dict()}"
+    assert auc["D1"] > auc["B4"] + 0.15, f"перевага над степенем не підтвердилася: {auc.to_dict()}"
+    assert recall["D1"] > recall["B4"], f"recall: {recall.to_dict()}"
+    # локалізація жертви для цієї форми не визначена
+    assert table["top1_accuracy"].isna().all()
+
+
+def test_block_side_is_recorded():
+    edges, windows = noisy_day(200)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S5",), block_sides=(6, 10), n_bots_grid=(6,),
+        victim=VICTIM, n_positions=4, seeds=(0,),
+    )
+    assert sorted(table["block_side"].unique()) == [6, 10]
+    assert table["scenario"].unique().tolist() == ["S5"]
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_injection.py tests/test_pipeline.py tests/test_experiments.py -q
+```
+
+Очікується: `ImportError` для `BlockConfig`, `add_coordinated_blocks`,
+`TypeError` про невідомий аргумент `block_sides`.
+
+- [ ] **Крок 3: Блок у `src/specad/injection.py`**
+
+```python
+BLOCK_TARGET_NET = ip_to_int("203.0.113.0")
+BLOCK_TARGET_SIZE = 1 << 8
+"""Цілі блоку: 203.0.113.0/24 (TEST-NET-3), окремо від ботів і клієнтів спалаху."""
+
+
+@dataclass(frozen=True)
+class BlockConfig:
+    """Скоординована структура: n_sources джерел до n_targets цілей, усі з усіма.
+
+    Степінь кожної вершини дорівнює протилежній стороні блоку, а λ₁ повного двочасткового
+    графа K(s,t) становить √(s·t). Тому при s = t = k степінь лишається k, а λ₁ теж k —
+    і якщо k менший за фоновий максимальний степінь, лічильник степеня блок не бачить,
+    тоді як фоновий λ₁ (≈√Δ для хаба з листками) блок помічає.
+    """
+
+    n_sources: int
+    n_targets: int
+    packets_per_edge: int = 2
+    bytes_per_packet: int = 500
+    seed: int = 0
+
+
+def block_addresses(cfg: BlockConfig, exclude: set[int]) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси джерел (із діапазону ботів) і цілей (із 203.0.113.0/24)."""
+    if cfg.n_targets > BLOCK_TARGET_SIZE:
+        raise ValueError(
+            f"цілей {cfg.n_targets} більше, ніж діапазон 203.0.113.0/24 ({BLOCK_TARGET_SIZE})"
+        )
+    sources = bot_ips(cfg.n_sources, cfg.seed, exclude)
+    rng = np.random.default_rng(cfg.seed + 1)
+    offsets = rng.permutation(BLOCK_TARGET_SIZE)[: cfg.n_targets]
+    targets = (BLOCK_TARGET_NET + offsets).astype(np.uint32)
+    return sources, targets
+
+
+def block_frame(
+    cfg: BlockConfig, wid: int, win_start_ts: float, sources: np.ndarray, targets: np.ndarray
+) -> pd.DataFrame:
+    """Ребра блоку: кожне джерело з кожною ціллю."""
+    left = np.repeat(sources, len(targets))
+    right = np.tile(targets, len(sources))
+    return pd.DataFrame(
+        {
+            "window_id": np.full(left.size, wid, dtype=np.int32),
+            "win_start_ts": np.full(left.size, win_start_ts, dtype=np.float64),
+            "ip_a": np.minimum(left, right).astype(np.uint32),
+            "ip_b": np.maximum(left, right).astype(np.uint32),
+            "packets": np.full(left.size, cfg.packets_per_edge, dtype=np.int32),
+            "bytes": np.full(
+                left.size, cfg.packets_per_edge * cfg.bytes_per_packet, dtype=np.int64
+            ),
+        }
+    )
+```
+
+- [ ] **Крок 4: `add_coordinated_blocks` у `src/specad/pipeline.py`**
+
+Будується так само, як `add_benign_surges`, через ті самі помічники `_add_window_traffic` і
+`_assemble_day`, але мітки ставляться (це атака):
+
+```python
+def add_coordinated_blocks(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: BlockConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Скоординовані блоки у вказаних вікнах: ребра, підсумки й мітки атак.
+
+    На відміну від спалаху, це атака, тож мітка ставиться. На відміну від зірки, у блоку
+    немає однієї жертви, тому поля локалізації для таких вікон лишаються невизначеними.
+    """
+```
+
+Кількість доданих пакетів у вікні — `n_sources * n_targets * packets_per_edge`.
+
+- [ ] **Крок 5: Сценарій S5 у `sensitivity_table`**
+
+Підпис отримує `block_sides: Sequence[int] = (6, 8, 12, 16, 24)`. У переборі:
+
+```python
+        if scenario == "S5":
+            grid = tuple(int(x) for x in block_sides)
+        elif scenario == "S3":
+            grid = (1,)
+        elif scenario == "S4":
+            ...
+```
+
+а для S5 замість `feature_table_with_injection` використовується блок:
+
+```python
+                    if scenario == "S5":
+                        block = BlockConfig(
+                            n_sources=int(side), n_targets=int(side), seed=int(seed)
+                        )
+                        positions = choose_start_windows(windows, n_positions, 1, int(seed))
+                        block_edges, block_windows, labels = add_coordinated_blocks(
+                            surge_edges, surge_windows, block, positions
+                        )
+                        features = compute_feature_table(
+                            block_edges, block_windows, weight=weight, labels=labels
+                        )
+                        victim_for_row = None  # у блоку немає однієї жертви
+                    else:
+                        ...
+```
+
+(`victim_for_row` передається в `evaluate_on`; для S5 це `None`, тож поля локалізації не з'являються
+і в таблиці стають NaN)
+
+У рядок результату додається `"block_side": int(side) if scenario == "S5" else 0`.
+
+- [ ] **Крок 6: CLI**
+
+```python
+    ap.add_argument(
+        "--block-sides",
+        default="6,8,12,16,24",
+        help="сторони щільного блоку для сценарію S5 (k джерел × k цілей)",
+    )
+```
+
+передається як `block_sides=tuple(int(x) for x in args.block_sides.split(","))`.
+
+- [ ] **Крок 7: Специфікація**
+
+У розділі 5.2 до таблиці сценаріїв додається:
+
+```
+| S5 | скоординований щільний блок: k джерел × k цілей, усі з усіма (внутрішня сітка ботнету або «ковровий» DDoS по підмережі) | єдина форма, де спектр має перевагу над степенем: степінь кожної вершини лише k, а λ₁ = k |
+```
+
+а в розділі 3 твердження новизни 1 замінюється на:
+
+```
+  1. показано, що спектральні ознаки виявляють скоординовану розподілену структуру, якої не
+     бачать ні лічильники обсягу, ні лічильник максимального степеня, тоді як для атаки на
+     одну жертву достатньо степеня. Межа встановлена й теоретично (√Δ ≤ λ₁ ≤ Δ: зірка додає
+     степеню N лінійно, а λ₁ — як √N), і експериментально (E1: на сценаріях S1–S4 різниця AUC
+     між D1 і B4 у межах 0.003; на сценарії S5 лічильник степеня сліпий, бо степінь блоку
+     нижчий за фоновий).
+```
+
+- [ ] **Крок 8: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+Якщо `test_spectral_detector_beats_the_degree_counter_on_coordinated_blocks` падає — **не
+послаблювати його**. Це означає, що твердження роботи не захищається навіть на тій формі, де теорія
+обіцяє перевагу, і тоді треба повідомити числа: вони стають головним результатом роботи, негативним.
+
+- [ ] **Крок 9: Коміт**
+
+```bash
+git add src/specad scripts tests docs
+git commit -m "Сценарій S5: структура, якої лічильник степеня не бачить"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
