@@ -7830,6 +7830,202 @@ git commit -m "Таблиці розділу 4 збираються зі рез�
 
 ---
 
+### Задача 25: кеш для прогонів зі спалахами й кількісне порівняння з N*
+
+**Файли:**
+- Змінити: `src/specad/experiments.py` (`_patched_feature_table` замість двох окремих шляхів)
+- Змінити: `scripts/make_report.py` (емпіричні пороги виявлення поряд із N*)
+- Тест: `tests/test_experiments.py`, `tests/test_make_report_cli.py`
+
+**Чому.** Два хвости після задачі 24.
+
+1. **Кеш не доходив до прогонів зі спалахами.** Комірка S5 подешевшала в 30 разів, але день зі
+   спалахами досі перераховувався повністю для кожного значення сітки, тож із `--surges` виграш
+   падав із 30× до 2×. Спалах зачіпає ті самі кілька вікон із тисяч, отже той самий прийом працює
+   і тут. Заодно два майже однакові шляхи (блок і зірка) зводяться до одного помічника: тримати
+   дві копії гарантії «збігається з повним перерахунком» означає рано чи пізно розійтися.
+2. **Порівняння з N* було якісним.** Специфікація обіцяє порівняти теоретичний поріг з емпіричною
+   кривою, а в таблицях лежали N* і крива окремо — читач мусив зводити їх очима. Тепер поряд із N*
+   стоїть найменше N, за якого середній recall досягає 0.5 і 0.9. Саме це й робить твердження
+   перевірним: якщо N* систематично лежить правіше за емпіричний поріг 0.5, умова консервативна,
+   як і заявлено; якщо лівіше — заявлена консервативність хибна.
+
+**Інтерфейси:**
+- Віддає: `experiments._patched_feature_table(clean, edges, windows, positions, weight, labels=None)`;
+  колонки `n_recall50` і `n_recall90` у таблиці N* звіту.
+
+- [ ] **Крок 1: Написати тести, що падають**
+
+Додати в `tests/test_experiments.py`:
+
+```python
+def test_patched_table_serves_both_blocks_and_surges():
+    # один помічник замість двох шляхів: гарантія рівності повному перерахунку мусить бути одна
+    from specad.experiments import _patched_feature_table
+    from specad.injection import BlockConfig, SurgeConfig
+    from specad.pipeline import add_benign_surges, add_coordinated_blocks, compute_feature_table
+
+    edges, windows = background(30)
+    clean = compute_feature_table(edges, windows)
+
+    block_edges, block_windows, labels = add_coordinated_blocks(
+        edges, windows, BlockConfig(n_sources=8, n_targets=8, seed=0), [7, 19]
+    )
+    patched_block = _patched_feature_table(
+        clean, block_edges, block_windows, [7, 19], "log", labels=labels
+    )
+    full_block = compute_feature_table(block_edges, block_windows, labels=labels)
+    pd.testing.assert_frame_equal(patched_block[full_block.columns], full_block)
+
+    surge_edges, surge_windows, mask = add_benign_surges(
+        edges, windows, SurgeConfig(n_clients=60, n_servers=3), [4, 11]
+    )
+    patched_surge = _patched_feature_table(clean, surge_edges, surge_windows, [4, 11], "log")
+    full_surge = compute_feature_table(surge_edges, surge_windows)
+    pd.testing.assert_frame_equal(patched_surge[full_surge.columns], full_surge)
+
+
+def test_surge_day_is_not_recomputed_in_full():
+    # із --surges виграш від кешу не повинен зникати
+    import time
+
+    edges, windows = background(400)
+    started = time.perf_counter()
+    table = sensitivity_table(
+        edges, windows, scenarios=("S2",), n_bots_grid=(50, 100), victim=VICTIM,
+        n_positions=5, seeds=(0,), n_surges=10,
+    )
+    elapsed = time.perf_counter() - started
+    assert len(table) == 2 * len(DETECTOR_SPECS)
+    # повний перерахунок дня для кожного значення сітки коштував би помітно більше;
+    # межа вибрана з великим запасом, щоб тест не ловив шум машини
+    assert elapsed < 30.0, elapsed
+```
+
+Додати в `tests/test_make_report_cli.py`:
+
+```python
+def test_report_puts_the_empirical_threshold_next_to_n_star(tmp_path):
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    rows = []
+    for n_bots, recall in ((10, 0.1), (20, 0.4), (40, 0.6), (80, 0.95)):
+        for seed in (0, 1):
+            rows.append(
+                {
+                    "scenario": "S2",
+                    "n_bots": n_bots,
+                    "seed": seed,
+                    "detector": "D1",
+                    "recall": recall,
+                    "n_star": 45.0,
+                    "k_effective": 3.3,
+                    "auc_attack_vs_surge": 0.9,
+                    "fpr_heldout": 0.01,
+                }
+            )
+    pd.DataFrame(rows).to_csv(metrics / "E1_w30.csv", index=False)
+    out = tmp_path / "chapter4.md"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--metrics-dir", str(metrics), "--out", str(out)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = out.read_text()
+    assert "n_recall50" in text and "n_recall90" in text
+    # recall досягає 0.5 на N = 40 і 0.9 на N = 80
+    assert "40" in text and "80" in text
+```
+
+- [ ] **Крок 2: Запустити тести, переконатися, що падають**
+
+```bash
+.venv/bin/pytest tests/test_experiments.py tests/test_make_report_cli.py -q
+```
+
+Очікується: `ImportError` для `_patched_feature_table` і відсутні колонки в таблиці N*.
+
+- [ ] **Крок 3: Один помічник у `src/specad/experiments.py`**
+
+`_patched_block_table` замінюється на загальніший:
+
+```python
+def _patched_feature_table(
+    clean: pd.DataFrame,
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    positions: Sequence[int],
+    weight: str,
+    labels: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Таблиця ознак дня, у якому змінено лише вікна з positions.
+
+    Служить і блокам (S5), і доброякісним спалахам: тримати два майже однакові шляхи
+    означало б рано чи пізно розійтися в гарантії «результат збігається з повним
+    перерахунком», а саме ця гарантія захищає числа експерименту.
+    """
+    patch = compute_feature_table(
+        edges,
+        windows,
+        weight=weight,
+        labels=labels,
+        only_windows=sorted({int(p) for p in positions}),
+    )
+    table = clean.copy()
+    if labels is not None:
+        table["label"] = labels
+    table = table.set_index("window_id")
+    patch = patch.set_index("window_id")
+    table.loc[patch.index, patch.columns] = patch
+    table = table.reset_index()
+    narrow = {name: dtype for name, dtype in FEATURE_DTYPES.items() if name in table.columns}
+    return table.astype(narrow)
+```
+
+У `sensitivity_table` день зі спалахами тепер будується через нього:
+
+```python
+            evaluated_clean = _patched_feature_table(
+                clean, surge_edges, surge_windows, surge_positions, weight
+            )
+```
+
+а гілка S5 викликає той самий помічник із `labels`.
+
+- [ ] **Крок 4: Емпіричні пороги у `scripts/make_report.py`**
+
+До таблиці N* додаються дві колонки: найменше N, за якого середній по seed-ах recall досягає 0.5
+і 0.9, обчислені окремо для кожної пари (сценарій, детектор):
+
+```python
+def empirical_threshold(frame: pd.DataFrame, level: float) -> float:
+    """Найменше N, за якого середній recall досягає level; NaN, якщо не досягає ніде."""
+    curve = frame.groupby("n_bots", as_index=False)["recall"].mean().sort_values("n_bots")
+    reached = curve[curve["recall"] >= level]
+    return float(reached["n_bots"].iloc[0]) if len(reached) else float("nan")
+```
+
+Колонки називаються `n_recall50` і `n_recall90`, і таблиця супроводжується підписом: якщо N* лежить
+правіше за `n_recall50`, умова виявлюваності консервативна, як і заявлено в розділі 4.6
+специфікації; якщо лівіше — заявлена консервативність не підтверджується і це треба написати в
+тексті роботи.
+
+- [ ] **Крок 5: Запустити тести**
+
+```bash
+.venv/bin/pytest -q
+```
+
+- [ ] **Крок 6: Коміт**
+
+```bash
+git add src/specad scripts tests
+git commit -m "Кеш працює і зі спалахами, N* порівнюється з емпіричним порогом"
+```
+
+---
+
 ## Самоперевірка плану
 
 **Покриття специфікації:**
