@@ -1,7 +1,7 @@
 """Синтетична інжекція DDoS на рівні агрегатів ребер вікна.
 
 Інжекція працює не з пакетами, а з уже агрегованими ребрами: для моделі графа це
-еквівалентно, але значно простіше й швидше. Сценарії S1–S4 описані в специфікації,
+еквівалентно, але значно простіше й швидше. Сценарії S1–S5 описані в специфікації,
 розділ 5.2. IP ботів беруться з 198.18.0.0/15 (benchmarking range за RFC 2544),
 якого в реальному трафіку немає.
 """
@@ -210,6 +210,72 @@ def surge_addresses(
     if servers is not None:
         return addresses, servers
     return addresses[: cfg.n_clients], addresses[cfg.n_clients :]
+
+
+BLOCK_TARGET_NET = ip_to_int("203.0.113.0")
+BLOCK_TARGET_SIZE = 1 << 8
+"""Цілі блоку: 203.0.113.0/24 (TEST-NET-3), окремо від ботів і клієнтів спалаху."""
+
+
+@dataclass(frozen=True)
+class BlockConfig:
+    """Скоординована структура: n_sources джерел до n_targets цілей, усі з усіма.
+
+    Степінь кожної вершини дорівнює протилежній стороні блоку, а λ₁ повного двочасткового
+    графа K(s,t) становить √(s·t). Тому при s = t = k степінь лишається k, а λ₁ теж k —
+    і якщо k менший за фоновий максимальний степінь, лічильник степеня блок не бачить,
+    тоді як фоновий λ₁ (≈√Δ для хаба з листками) блок помічає.
+    """
+
+    n_sources: int
+    n_targets: int
+    packets_per_edge: int = 2
+    bytes_per_packet: int = 500
+    seed: int = 0
+
+
+def block_addresses(cfg: BlockConfig, exclude: set[int]) -> tuple[np.ndarray, np.ndarray]:
+    """Адреси джерел (із діапазону ботів) і цілей (із 203.0.113.0/24).
+
+    exclude стосується обох сторін: адреса фону не стає ні джерелом, ні ціллю блоку.
+    """
+    if cfg.n_targets > BLOCK_TARGET_SIZE:
+        raise ValueError(
+            f"цілей {cfg.n_targets} більше, ніж діапазон 203.0.113.0/24 ({BLOCK_TARGET_SIZE})"
+        )
+    sources = bot_ips(cfg.n_sources, cfg.seed, exclude)
+    rng = np.random.default_rng(cfg.seed + 1)
+    free = [
+        BLOCK_TARGET_NET + int(offset)
+        for offset in rng.permutation(BLOCK_TARGET_SIZE)
+        if BLOCK_TARGET_NET + int(offset) not in exclude
+    ]
+    if len(free) < cfg.n_targets:
+        raise ValueError(
+            f"потрібно {cfg.n_targets} цілей, а діапазон 203.0.113.0/24 дає лише {len(free)} вільних"
+        )
+    targets = np.array(free[: cfg.n_targets], dtype=np.uint32)
+    return sources, targets
+
+
+def block_frame(
+    cfg: BlockConfig, wid: int, win_start_ts: float, sources: np.ndarray, targets: np.ndarray
+) -> pd.DataFrame:
+    """Ребра блоку: кожне джерело з кожною ціллю."""
+    left = np.repeat(sources, len(targets))
+    right = np.tile(targets, len(sources))
+    return pd.DataFrame(
+        {
+            "window_id": np.full(left.size, wid, dtype=np.int32),
+            "win_start_ts": np.full(left.size, win_start_ts, dtype=np.float64),
+            "ip_a": np.minimum(left, right).astype(np.uint32),
+            "ip_b": np.maximum(left, right).astype(np.uint32),
+            "packets": np.full(left.size, cfg.packets_per_edge, dtype=np.int32),
+            "bytes": np.full(
+                left.size, cfg.packets_per_edge * cfg.bytes_per_packet, dtype=np.int64
+            ),
+        }
+    )
 
 
 def inject(

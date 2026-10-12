@@ -31,8 +31,16 @@ from .detectors import (
 )
 from .evaluate import detection_delay, localization_accuracy, window_metrics
 from .features import window_features
-from .injection import SurgeConfig, choose_start_windows, config_for
-from .pipeline import add_benign_surges, compute_feature_table, feature_table_with_injection
+from .injection import BlockConfig, SurgeConfig, choose_start_windows, config_for
+from .pipeline import (
+    add_benign_surges,
+    add_coordinated_blocks,
+    compute_feature_table,
+    feature_table_with_injection,
+)
+
+LOCALIZATION_COLUMNS = ("top1_accuracy", "top3_accuracy", "localized_windows")
+"""Колонки локалізації жертви: для сценарію без одної жертви (S5) вони не визначені."""
 
 
 @dataclass(frozen=True)
@@ -219,6 +227,7 @@ def sensitivity_table(
     surge_clients: int = 0,
     surge_servers: int = 0,
     surge_packets: int = 3,
+    block_sides: Sequence[int] = (6, 8, 12, 16, 24),
 ) -> pd.DataFrame:
     """E1: recall залежно від сценарію, кількості джерел, інтенсивності та детектора.
 
@@ -262,6 +271,15 @@ def sensitivity_table(
     після атаки здавався б хибною тривогою спалаху, а сила атаки впливала б на «хибні»
     тривоги; через це число не залежить ні від сценарію, ні від seed-а, а від N залежить
     лише через розмір спалаху.
+
+    Сценарій S5 — скоординований щільний блок k джерел × k цілей, усі з усіма; сітка k задана
+    block_sides, а n_bots_grid до нього не застосовується. Степінь кожної вершини блоку
+    дорівнює k, а λ₁ = k: за k нижчого від фонового максимального степеня лічильник степеня
+    блок не бачить, а спектральний детектор бачить. Єдиної жертви тут немає, тож
+    victim_degree, n_star і поля локалізації (top1_accuracy, top3_accuracy, localized_windows)
+    у рядках S5 — NaN, а volume_ratio теж NaN: обсяг блоку задає k, а не частка медіани.
+    Колонка n_bots для S5 дорівнює k (кількості джерел), block_side — теж k, а в решти
+    сценаріїв block_side = 0. Спалах масштабується разом з k, як і з N для зірки.
     """
     clean = compute_feature_table(edges, windows, weight=weight)
     calibrated = {spec.name: (spec, *calibrate(clean, spec, fpr_target)) for spec in specs}
@@ -329,8 +347,11 @@ def sensitivity_table(
 
     rows: list[dict] = []
     for scenario in scenarios:
-        # S3 — сценарій одного джерела, тож сітка кількості ботів до нього не застосовується
-        if scenario == "S3":
+        # S5 має власну сітку сторін блоку; S3 — сценарій одного джерела, тож сітка кількості
+        # ботів не застосовується до жодного з двох
+        if scenario == "S5":
+            grid = tuple(int(x) for x in block_sides)
+        elif scenario == "S3":
             grid = (1,)
         elif scenario == "S4":
             # специфікація, розділ 5.2; dict.fromkeys не дублює 5000, якщо його вже задано
@@ -341,38 +362,58 @@ def sensitivity_table(
             surge_edges, surge_windows, surge_mask, evaluated_clean, surge_alarm_rate = (
                 evaluated_day(int(n_bots))
             )
-            for ratio in volume_ratios:
+            # у S5 немає частки медіани обсягу, тож сітка інтенсивностей до нього не застосовується
+            for ratio in (None,) if scenario == "S5" else volume_ratios:
                 for seed in seeds:
-                    overrides: dict = {"seed": int(seed)}
-                    if ratio is not None:
-                        overrides["volume_ratio"] = float(ratio)
-                    cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, **overrides)
-                    if det_d1 is not None:
-                        k_effective = required_raw_z(
-                            thr_d1, d1_baseline, det_d1.alpha, cfg.duration
+                    if scenario == "S5":
+                        duration = 1
+                        block = BlockConfig(
+                            n_sources=int(n_bots), n_targets=int(n_bots), seed=int(seed)
                         )
-                        n_star = detectability_threshold(
-                            clean["lambda1_bin"].to_numpy()[train],
-                            victim_degree,
-                            k=k_effective,
+                        positions = choose_start_windows(windows, n_positions, duration, int(seed))
+                        block_edges, block_windows, labels = add_coordinated_blocks(
+                            surge_edges, surge_windows, block, positions
                         )
+                        features = compute_feature_table(
+                            block_edges, block_windows, weight=weight, labels=labels
+                        )
+                        victim_for_row = None  # у блоку немає однієї жертви
                     else:
-                        k_effective = float("nan")
-                        n_star = float("nan")
-                    positions = choose_start_windows(windows, n_positions, cfg.duration, int(seed))
-                    features = feature_table_with_injection(
-                        evaluated_clean, surge_edges, surge_windows, cfg, positions, weight=weight
-                    )
+                        overrides: dict = {"seed": int(seed)}
+                        if ratio is not None:
+                            overrides["volume_ratio"] = float(ratio)
+                        cfg = config_for(scenario, n_bots=int(n_bots), victim=victim, **overrides)
+                        duration = cfg.duration
+                        positions = choose_start_windows(windows, n_positions, duration, int(seed))
+                        features = feature_table_with_injection(
+                            evaluated_clean, surge_edges, surge_windows, cfg, positions,
+                            weight=weight,
+                        )
+                        victim_for_row = victim
+                    k_effective = n_star = float("nan")
+                    if det_d1 is not None:
+                        k_effective = required_raw_z(thr_d1, d1_baseline, det_d1.alpha, duration)
+                        if scenario != "S5":  # умова Т4 описує зірку на одну жертву
+                            n_star = detectability_threshold(
+                                clean["lambda1_bin"].to_numpy()[train],
+                                victim_degree,
+                                k=k_effective,
+                            )
                     attacked = features["label"].to_numpy().astype(bool)
                     for name, (spec, det, thr) in calibrated.items():
-                        metrics = evaluate_on(features, spec, det, thr, victim=victim)
+                        metrics = evaluate_on(features, spec, det, thr, victim=victim_for_row)
                         rows.append(
                             {
                                 "scenario": scenario,
                                 "n_bots": int(n_bots),
-                                "volume_ratio": cfg.volume_ratio,
+                                "block_side": int(n_bots) if scenario == "S5" else 0,
+                                "volume_ratio": (
+                                    float("nan") if scenario == "S5" else cfg.volume_ratio
+                                ),
                                 "seed": int(seed),
-                                "victim_degree": victim_degree,
+                                "victim_degree": (
+                                    float("nan") if scenario == "S5" else victim_degree
+                                ),
                                 "n_star": n_star,
                                 "k_effective": k_effective,
                                 "fpr_heldout": heldout_fpr[name],
@@ -381,6 +422,7 @@ def sensitivity_table(
                                 "auc_attack_vs_surge": _auc_attack_vs_surge(
                                     features, spec, det, attacked, surge_mask
                                 ),
+                                **{column: float("nan") for column in LOCALIZATION_COLUMNS},
                                 **metrics,
                             }
                         )

@@ -45,6 +45,27 @@ from specad.experiments import (  # noqa: E402
 from specad.ipaddr import ip_to_int  # noqa: E402
 
 
+def panel_conditions(table: pd.DataFrame) -> list[tuple[str, float]]:
+    """Пари (сценарій, інтенсивність), по одній панелі на кожну.
+
+    У S5 інтенсивності немає (volume_ratio = NaN), а groupby за замовчуванням відкидає ключі
+    з NaN: S5 мовчки зник би з усіх рисунків, тож пари беруться без groupby.
+    """
+    keys = table[["scenario", "volume_ratio"]].drop_duplicates()
+    pairs = [(str(scenario), float(ratio)) for scenario, ratio in keys.itertuples(index=False)]
+    return sorted(pairs, key=lambda c: (c[0], -np.inf if np.isnan(c[1]) else c[1]))
+
+
+def panel_rows(table: pd.DataFrame, scenario: str, ratio: float) -> pd.DataFrame:
+    """Рядки таблиці однієї панелі; NaN-інтенсивність порівнюється як NaN, а не через ==."""
+    same = table["volume_ratio"].isna() if np.isnan(ratio) else table["volume_ratio"] == ratio
+    return table[(table["scenario"] == scenario) & same]
+
+
+def panel_title(scenario: str, ratio: float) -> str:
+    return f"{scenario}, блок k×k" if np.isnan(ratio) else f"{scenario}, інтенсивність ×{ratio:g}"
+
+
 def plot_e1(table: pd.DataFrame, path: Path) -> None:
     """Криві recall(N): по одній панелі на кожну наявну пару (сценарій, інтенсивність).
 
@@ -52,13 +73,13 @@ def plot_e1(table: pd.DataFrame, path: Path) -> None:
     власну типову інтенсивність. У легенді стоїть фактична частка хибних тривог на
     відкладеній частині: без неї читач порівнював би recall-и при різних FPR.
     """
-    conditions = sorted(table.groupby(["scenario", "volume_ratio"]).groups)
+    conditions = panel_conditions(table)
     columns = min(len(conditions), 3) or 1
     rows = (len(conditions) + columns - 1) // columns
     fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 4 * rows), squeeze=False)
     flat = [ax for row in axes for ax in row]
     for ax, (scenario, ratio) in zip(flat, conditions):
-        part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+        part = panel_rows(table, scenario, ratio)
         for detector in sorted(part["detector"].unique()):
             sub = part[part["detector"] == detector]
             stats = sub.groupby("n_bots")["recall"].agg(["mean", "min", "max"]).sort_index()
@@ -70,9 +91,9 @@ def plot_e1(table: pd.DataFrame, path: Path) -> None:
         if np.isfinite(n_star) and n_star > 0:
             ax.axvline(n_star, color="gray", linestyle="--", label=f"N* ≈ {n_star:.0f}")
         ax.set_xscale("log")
-        ax.set_xlabel("кількість джерел N")
+        ax.set_xlabel("сторона блоку k" if np.isnan(ratio) else "кількість джерел N")
         ax.set_ylabel("recall")
-        ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+        ax.set_title(panel_title(scenario, ratio))
         ax.set_ylim(-0.05, 1.05)
         ax.legend(fontsize=8)
     for ax in flat[len(conditions):]:
@@ -92,22 +113,23 @@ def plot_tradeoff(table: pd.DataFrame, path: Path) -> None:
     """
     if "surge_alarm_rate" not in table.columns or table["surge_alarm_rate"].isna().all():
         return
-    conditions = sorted(table.groupby(["scenario", "volume_ratio"]).groups)
+    conditions = panel_conditions(table)
     columns = min(len(conditions), 3) or 1
     rows = (len(conditions) + columns - 1) // columns
     fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 5 * rows), squeeze=False)
     flat = [ax for row in axes for ax in row]
     for ax, (scenario, ratio) in zip(flat, conditions):
-        part = table[(table["scenario"] == scenario) & (table["volume_ratio"] == ratio)]
+        part = panel_rows(table, scenario, ratio)
         for detector in sorted(part["detector"].unique()):
             sub = part[part["detector"] == detector]
             stats = sub.groupby("n_bots")[["recall", "surge_alarm_rate"]].mean().sort_index()
             ax.plot(stats["surge_alarm_rate"], stats["recall"], marker="o", label=detector)
             for n_bots, row in stats.iterrows():
-                ax.annotate(f"N={n_bots}", (row["surge_alarm_rate"], row["recall"]), fontsize=7)
+                name = "k" if np.isnan(ratio) else "N"
+                ax.annotate(f"{name}={n_bots}", (row["surge_alarm_rate"], row["recall"]), fontsize=7)
         ax.set_xlabel("хибні тривоги на доброякісних спалахах")
         ax.set_ylabel("recall на атаках")
-        ax.set_title(f"{scenario}, інтенсивність ×{ratio:g}")
+        ax.set_title(panel_title(scenario, ratio))
         ax.set_xlim(-0.05, 1.05)
         ax.set_ylim(-0.05, 1.05)
         ax.legend(fontsize=8)
@@ -198,6 +220,11 @@ def main() -> None:
         help="скільки серверів фону приймають спалах (0 — n_bots // 20)",
     )
     ap.add_argument("--surge-packets", type=int, default=3, help="пакетів на клієнта у спалаху")
+    ap.add_argument(
+        "--block-sides",
+        default="6,8,12,16,24",
+        help="сторони щільного блоку для сценарію S5 (k джерел × k цілей)",
+    )
     ap.add_argument("--weight", default="log", choices=["bin", "log", "raw"])
     ap.add_argument("--fpr-target", type=float, default=0.01)
     ap.add_argument(
@@ -210,6 +237,7 @@ def main() -> None:
     ap.add_argument("--figures-dir", default="results/figures")
     args = ap.parse_args()
 
+    block_sides = tuple(int(x) for x in args.block_sides.split(","))
     metrics_dir = Path(args.metrics_dir)
     figures_dir = Path(args.figures_dir)
     metrics_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +272,7 @@ def main() -> None:
             n_surges=args.surges,
             surge_servers=args.surge_servers,
             surge_packets=args.surge_packets,
+            block_sides=block_sides,
         )
         draw = plot_e1
 
@@ -281,6 +310,7 @@ def main() -> None:
                 n_surges=args.surges,
                 surge_servers=args.surge_servers,
                 surge_packets=args.surge_packets,
+                block_sides=block_sides,
             )
             part["ablation"] = f"weight={weight}"
             parts.append(part)
@@ -303,6 +333,7 @@ def main() -> None:
             n_surges=args.surges,
             surge_servers=args.surge_servers,
             surge_packets=args.surge_packets,
+            block_sides=block_sides,
         )
         loo["ablation"] = "leave-one-out"
         parts.append(loo)

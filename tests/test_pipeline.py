@@ -349,3 +349,47 @@ def test_surge_clients_may_repeat_across_windows():
     out_edges, _, mask = add_benign_surges(edges, windows, cfg, positions=[2, 5, 9], targets=busy)
     assert mask.sum() == 3
     assert len(out_edges) == len(edges) + 3 * 30000
+
+
+def test_coordinated_blocks_are_labelled_as_attacks():
+    from specad.injection import BlockConfig
+    from specad.pipeline import add_coordinated_blocks
+
+    edges, windows = background(20)
+    cfg = BlockConfig(n_sources=8, n_targets=8)
+    out_edges, out_windows, labels = add_coordinated_blocks(edges, windows, cfg, positions=[5, 12])
+    assert labels.sum() == 2 and labels.dtype == np.int8
+    assert out_windows.loc[5, "n_edges"] == windows.loc[5, "n_edges"] + 64
+    table = compute_feature_table(out_edges, out_windows, labels=labels)
+    assert table.loc[5, "lambda1_bin"] > 3 * table.loc[6, "lambda1_bin"]
+    assert table.loc[5, "max_degree"] == 8
+
+
+def test_coordinated_block_window_summary_matches_the_edges():
+    from specad.injection import BlockConfig
+    from specad.pipeline import add_coordinated_blocks
+
+    edges, windows = background(20)
+    cfg = BlockConfig(n_sources=5, n_targets=6, packets_per_edge=3, bytes_per_packet=400)
+    out_edges, out_windows, labels = add_coordinated_blocks(edges, windows, cfg, positions=[7])
+    part = out_edges[out_edges["window_id"] == 7]
+    assert out_windows.loc[7, "n_edges"] == len(part) == 3 + 30
+    assert out_windows.loc[7, "n_nodes"] == len(set(part["ip_a"]) | set(part["ip_b"])) == 4 + 11
+    assert out_windows.loc[7, "packets"] == 300 + 5 * 6 * 3
+    assert out_windows.loc[7, "bytes"] == 180000 + 5 * 6 * 3 * 400
+    assert np.isnan(out_windows.loc[7, "entropy_src"]) and np.isnan(out_windows.loc[7, "entropy_dst"])
+    assert not np.isnan(out_windows.loc[6, "entropy_src"])
+    assert labels.nonzero()[0].tolist() == [7]
+    pd.testing.assert_frame_equal(
+        out_edges[out_edges["window_id"] != 7].reset_index(drop=True),
+        edges[edges["window_id"] != 7].reset_index(drop=True),
+    )
+
+
+def test_coordinated_block_refuses_an_unknown_window():
+    from specad.injection import BlockConfig
+    from specad.pipeline import add_coordinated_blocks
+
+    edges, windows = background(10)
+    with pytest.raises(ValueError, match="вікна 99"):
+        add_coordinated_blocks(edges, windows, BlockConfig(n_sources=3, n_targets=3), positions=[99])

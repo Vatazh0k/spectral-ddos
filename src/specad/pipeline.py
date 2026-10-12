@@ -14,9 +14,12 @@ import pandas as pd
 
 from .features import window_features
 from .injection import (
+    BlockConfig,
     InjectionConfig,
     SurgeConfig,
     _attack_frame,
+    block_addresses,
+    block_frame,
     bot_ips,
     packets_per_bot,
     position_seed,
@@ -183,6 +186,42 @@ def add_benign_surges(
 
     out_edges = _assemble_day(frames, windows, out_windows, np.flatnonzero(surge_mask))
     return out_edges, out_windows, surge_mask
+
+
+def add_coordinated_blocks(
+    edges: pd.DataFrame,
+    windows: pd.DataFrame,
+    cfg: BlockConfig,
+    positions: Sequence[int],
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    """Скоординовані блоки у вказаних вікнах: ребра, підсумки й мітки атак.
+
+    На відміну від спалаху, це атака, тож мітка ставиться. На відміну від зірки, у блоку
+    немає однієї жертви, тому поля локалізації для таких вікон лишаються невизначеними.
+
+    Збирається тими самими помічниками, що й спалахи (_add_window_traffic, _assemble_day).
+    Блок кожної позиції має власний seed від (cfg.seed, номер позиції), тож джерела й цілі
+    різні між позиціями. Адреси різних вікон можуть збігатися: кожне вікно є окремим графом.
+    """
+    ts_by_window = windows.set_index("window_id")["win_start_ts"].to_dict()
+    id_to_row = {int(w): i for i, w in enumerate(windows["window_id"].tolist())}
+    exclude = set(edges["ip_a"].tolist()) | set(edges["ip_b"].tolist())
+    labels = np.zeros(len(windows), dtype=np.int8)
+    out_windows = windows.copy()
+    frames = [edges]
+    for i, start in enumerate(positions):
+        cfg_i = replace(cfg, seed=position_seed(cfg.seed, i))
+        wid = int(start)
+        if wid not in ts_by_window:
+            raise ValueError(f"вікна {wid} немає в таблиці вікон")
+        sources, targets = block_addresses(cfg_i, exclude)
+        frames.append(block_frame(cfg_i, wid, ts_by_window[wid], sources, targets))
+        added = cfg_i.n_sources * cfg_i.n_targets * cfg_i.packets_per_edge
+        _add_window_traffic(out_windows, id_to_row[wid], added, added * cfg_i.bytes_per_packet)
+        labels[id_to_row[wid]] = 1
+
+    out_edges = _assemble_day(frames, windows, out_windows, np.flatnonzero(labels))
+    return out_edges, out_windows, labels
 
 
 def compute_feature_table(

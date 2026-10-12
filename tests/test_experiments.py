@@ -501,3 +501,31 @@ def test_surge_scales_with_the_attack_and_lands_on_background_servers():
         touched = pd.concat([added["ip_a"], added["ip_b"]])
         hit = touched[touched.isin(ranked[:servers])]
         assert len(hit) == len(added)  # кожне ребро спалаху кінчається на цільовому сервері
+
+
+def test_spectral_detector_beats_the_degree_counter_on_coordinated_blocks():
+    # це і є твердження роботи у вигляді перевірки: на щільному блоці, степінь якого нижчий
+    # за фоновий, лічильник степеня сліпий, а спектральний детектор — ні.
+    # Якщо цей тест падає, твердження не захищається, і це результат, а не дефект тесту.
+    edges, windows = noisy_day(400)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S5",), block_sides=(12,), n_bots_grid=(12,),
+        victim=VICTIM, n_positions=8, seeds=(0, 1), n_surges=20,
+    )
+    auc = table.groupby("detector")["auc_attack_vs_surge"].mean()
+    recall = table.groupby("detector")["recall"].mean()
+    assert auc["D1"] > 0.85, f"спектральний детектор не відрізняє блок: {auc.to_dict()}"
+    assert auc["D1"] > auc["B4"] + 0.15, f"перевага над степенем не підтвердилася: {auc.to_dict()}"
+    assert recall["D1"] > recall["B4"], f"recall: {recall.to_dict()}"
+    # локалізація жертви для цієї форми не визначена
+    assert table["top1_accuracy"].isna().all()
+
+
+def test_block_side_is_recorded():
+    edges, windows = noisy_day(200)
+    table = sensitivity_table(
+        edges, windows, scenarios=("S5",), block_sides=(6, 10), n_bots_grid=(6,),
+        victim=VICTIM, n_positions=4, seeds=(0,),
+    )
+    assert sorted(table["block_side"].unique()) == [6, 10]
+    assert table["scenario"].unique().tolist() == ["S5"]

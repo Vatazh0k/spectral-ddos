@@ -338,3 +338,51 @@ def test_plot_tradeoff_is_skipped_without_surge_data(tmp_path):
     module.plot_tradeoff(rows.assign(surge_alarm_rate=float("nan")), tmp_path / "nan.pdf")
     module.plot_tradeoff(rows.drop(columns=["surge_alarm_rate"]), tmp_path / "missing.pdf")
     assert not (tmp_path / "nan.pdf").exists() and not (tmp_path / "missing.pdf").exists()
+
+
+def test_e1_runs_the_coordinated_block_scenario_and_keeps_it_in_the_figures(tmp_path):
+    edges_path, windows_path = prepare(tmp_path)
+    cmd = [
+        sys.executable, str(Path("scripts/run_experiments.py")),
+        "--experiment", "E1",
+        "--edges", str(edges_path), "--windows", str(windows_path),
+        "--victim", "192.168.10.50",
+        "--scenarios", "S1,S5", "--n-bots-grid", "50", "--block-sides", "4,8",
+        "--positions", "3", "--seeds", "0", "--surges", "4", "--dt-label", "30",
+        "--metrics-dir", str(tmp_path / "metrics"),
+        "--figures-dir", str(tmp_path / "figures"),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    table = pd.read_csv(tmp_path / "metrics" / "E1_w30.csv")
+    blocks = table[table["scenario"] == "S5"]
+    # сітка S5 — це block_sides, а не n_bots_grid; локалізація для нього не визначена
+    assert sorted(blocks["block_side"].unique()) == [4, 8]
+    assert blocks["top1_accuracy"].isna().all() and blocks["volume_ratio"].isna().all()
+    assert (table[table["scenario"] == "S1"]["block_side"] == 0).all()
+    assert (tmp_path / "figures" / "E1_w30.pdf").exists()
+
+
+def test_plots_keep_the_block_scenario_which_has_no_intensity(tmp_path, monkeypatch):
+    # volume_ratio у S5 — NaN; groupby за замовчуванням відкинув би такі рядки,
+    # і S5 мовчки зник би з обох рисунків
+    module = load_script_module()
+    figures = []
+    real_subplots = module.plt.subplots
+
+    def recording_subplots(*args, **kwargs):
+        fig, axes = real_subplots(*args, **kwargs)
+        figures.append(fig)
+        return fig, axes
+
+    monkeypatch.setattr(module.plt, "subplots", recording_subplots)
+    rows = pd.DataFrame(tradeoff_rows() + e1_rows()).drop_duplicates(
+        ["scenario", "volume_ratio", "detector", "n_bots"]
+    )
+    blocks = rows[rows["scenario"] == "S1"].assign(scenario="S5", volume_ratio=float("nan"))
+    table = pd.concat([rows, blocks], ignore_index=True).assign(surge_alarm_rate=0.1, n_star=40.0)
+    module.plot_e1(table, tmp_path / "e1.pdf")
+    module.plot_tradeoff(table, tmp_path / "tradeoff.pdf")
+    for fig in figures:
+        titles = [ax.get_title() for ax in fig.axes if ax.axison]
+        assert titles == ["S1, інтенсивність ×1", "S2, інтенсивність ×0.2", "S5, блок k×k"]

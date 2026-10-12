@@ -326,3 +326,53 @@ def test_surge_targets_may_be_fewer_than_servers_but_not_empty():
     inside = np.array([ip_to_int("172.16.0.5")], dtype=np.uint32)
     clients, _ = surge_addresses(SurgeConfig(n_clients=65535, n_servers=1), exclude=set(), targets=inside)
     assert int(inside[0]) not in set(clients.tolist())
+
+
+def test_block_is_dense_but_not_branched():
+    # у цьому й суть сценарію: степінь кожної вершини лише k, а λ₁ повного
+    # двочасткового графа K(k,k) дорівнює k — тож спектр бачить те, чого не бачить степінь
+    from specad.features import window_features
+    from specad.injection import BlockConfig, block_addresses, block_frame
+    from tests.test_features import star_edges
+
+    k = 12
+    cfg = BlockConfig(n_sources=k, n_targets=k)
+    sources, targets = block_addresses(cfg, exclude=set())
+    frame = block_frame(cfg, wid=0, win_start_ts=1000.0, sources=sources, targets=targets)
+    assert len(frame) == k * k
+    assert (frame["ip_a"] < frame["ip_b"]).all()
+
+    f = window_features(frame)
+    assert f["n_nodes"] == 2 * k
+    assert f["max_degree"] == k
+    assert np.isclose(f["lambda1_bin"], k, rtol=1e-6)
+    # порівняння за кількістю вершин, а не ребер: зірка з тією самою кількістю вершин має
+    # удвічі більший степінь, але втричі меншу λ₁ — рівно те, що й розрізняє два методи.
+    # (За однакової кількості ребер λ₁ збіглися б: зірка з k² ребер теж має λ₁ = k.)
+    star = window_features(star_edges(2 * k - 1))
+    assert star["n_nodes"] == 2 * k
+    assert star["max_degree"] == 2 * k - 1 > f["max_degree"]
+    assert star["lambda1_bin"] < 0.5 * f["lambda1_bin"]
+
+
+def test_block_addresses_are_reproducible_distinct_and_avoid_the_background():
+    from specad.injection import BLOCK_TARGET_NET, BLOCK_TARGET_SIZE, BlockConfig, block_addresses
+
+    cfg = BlockConfig(n_sources=20, n_targets=30, seed=3)
+    sources, targets = block_addresses(cfg, exclude=set())
+    again = block_addresses(cfg, exclude=set())
+    assert np.array_equal(sources, again[0]) and np.array_equal(targets, again[1])
+    assert len(set(sources.tolist())) == 20 and len(set(targets.tolist())) == 30
+    assert ((targets >= BLOCK_TARGET_NET) & (targets < BLOCK_TARGET_NET + BLOCK_TARGET_SIZE)).all()
+    other = block_addresses(BlockConfig(n_sources=20, n_targets=30, seed=4), exclude=set())
+    assert not np.array_equal(sources, other[0]) and not np.array_equal(targets, other[1])
+    # адреса фону не стають ні джерелом, ні ціллю
+    busy = set(sources.tolist()) | set(targets.tolist())
+    clean_sources, clean_targets = block_addresses(cfg, exclude=busy)
+    assert not busy & (set(clean_sources.tolist()) | set(clean_targets.tolist()))
+    # коли вільних цілей менше, ніж потрібно, це помилка, а не тихе скорочення блоку
+    full = {BLOCK_TARGET_NET + i for i in range(BLOCK_TARGET_SIZE - 5)}
+    with pytest.raises(ValueError, match="вільних"):
+        block_addresses(BlockConfig(n_sources=2, n_targets=6), exclude=full)
+    with pytest.raises(ValueError, match="більше, ніж діапазон"):
+        block_addresses(BlockConfig(n_sources=2, n_targets=BLOCK_TARGET_SIZE + 1), exclude=set())
