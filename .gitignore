@@ -14,3 +14,6 @@ results/*
 !results/figures/
 .superpowers/
 *.egg-info/
+
+# демонстраційний прогін на синтетиці: не має маскуватися під реальні результати
+results/demo/
