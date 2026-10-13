@@ -8,10 +8,11 @@ __pycache__/
 # Вхідні дані (PCAP) і проміжні агрегати не версіонуємо
 data/
 
-# З результатів зберігаємо лише метрики й рисунки
+# З результатів зберігаємо лише метрики, рисунки й опис розкладки
 results/*
 !results/metrics/
 !results/figures/
+!results/README.md
 .superpowers/
 *.egg-info/
 
