@@ -32,7 +32,7 @@ def title_page(t):
     right(C.STUDENT_SHORT)
     t.blank(line=1.0)
     right("Керівник практики від кафедри:")
-    right(f"доц. {C.HEAD_UNI_SHORT}")
+    right(C.HEAD_UNI_SHORT)
     t.blank(line=1.0)
     right("Керівник практики від підприємства:")
     right(C.HEAD_BASE_SHORT)
@@ -58,8 +58,8 @@ def intro(t):
         f"{C.FACULTY} Львівського національного університету імені Івана Франка, "
         f"в період з {C.DATE_FROM} по {C.DATE_TO} проходив виробничу "
         f"(переддипломну) практику в ІТ-компанії {C.BASE} (м. {C.CITY}) під "
-        f"керівництвом {C.HEAD_BASE_SHORT} (від підприємства) та доцента "
-        f"{C.HEAD_UNI_SHORT} (від кафедри {C.KAFEDRA}).")
+        f"керівництвом {C.HEAD_BASE_GEN} (від підприємства) та "
+        f"{C.HEAD_UNI_GEN} (від кафедри {C.KAFEDRA}).")
 
 
 def goals(t):
