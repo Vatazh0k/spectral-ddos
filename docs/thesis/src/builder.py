@@ -276,8 +276,9 @@ class Thesis:
     def table(self, caption, headers, rows, widths=None, size=Pt(12), align_first_left=True):
         """Назва таблиці — над таблицею, вирівняна за правим краєм (п. 6.5)."""
         self.blank()
-        cap = self.p(caption, align=WD_ALIGN_PARAGRAPH.RIGHT, indent=False, line=1.0)
-        _keep_with_next(cap)
+        if caption:
+            cap = self.p(caption, align=WD_ALIGN_PARAGRAPH.RIGHT, indent=False, line=1.0)
+            _keep_with_next(cap)
         t = self.doc.add_table(rows=1, cols=len(headers))
         t.style = "Table Grid"
         t.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -304,11 +305,32 @@ class Thesis:
                 r = par.add_run(str(v))
                 _set_font(r, size=size)
         if widths:
-            for row in t.rows:
-                for i, w in enumerate(widths):
-                    row.cells[i].width = Cm(w)
+            self._apply_widths(t, widths)
         self.blank()
         return t
+
+    @staticmethod
+    def _apply_widths(table, widths_cm):
+        """Фіксована розкладка: ширини треба записати і в клітинки, і в w:tblGrid,
+        інакше LibreOffice розкладає стовпці рівномірно."""
+        table.autofit = False
+        tbl = table._tbl
+        tblPr = tbl.find(qn("w:tblPr"))
+        grid = tbl.find(qn("w:tblGrid"))
+        if grid is not None:
+            tbl.remove(grid)
+        grid = OxmlElement("w:tblGrid")
+        for w in widths_cm:
+            col = OxmlElement("w:gridCol")
+            col.set(qn("w:w"), str(int(Cm(w).twips)))
+            grid.append(col)
+        tblPr.addnext(grid)
+        layout = OxmlElement("w:tblLayout")
+        layout.set(qn("w:type"), "fixed")
+        tblPr.append(layout)
+        for row in table.rows:
+            for i, w in enumerate(widths_cm):
+                row.cells[i].width = Cm(w)
 
     @staticmethod
     def _repeat_header(row):
