@@ -2,7 +2,7 @@
 from docx.enum.text import WD_ALIGN_PARAGRAPH as AL
 from docx.shared import Pt, Cm
 
-AUTHOR = "Урбановський А."
+AUTHOR = "Урбановський А. С."
 GROUP = "ПМіМ-23с"
 SPEC = "F3 «Комп'ютерні науки»"
 TITLE = "ВИЯВЛЕННЯ АНОМАЛІЙ У МЕРЕЖЕВОМУ ТРАФІКУ МЕТОДАМИ СПЕКТРАЛЬНОЇ ТЕОРІЇ ГРАФІВ"
@@ -66,7 +66,7 @@ def task_page(t):
     L("ЗАВДАННЯ", bold=True)
     L("НА КВАЛІФІКАЦІЙНУ (МАГІСТЕРСЬКУ) РОБОТУ СТУДЕНТУ", bold=True)
     t.blank(line=1.0)
-    L("Урбановському Антону ______________________________", align=AL.CENTER)
+    L("Урбановському Антону Сергійовичу", align=AL.CENTER)
     L("(прізвище, ім'я, по батькові)", size=Pt(9))
     t.blank(line=1.0)
 
