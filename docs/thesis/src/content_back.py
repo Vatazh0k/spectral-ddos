@@ -112,6 +112,11 @@ def conclusions(t):
 def references(t):
     t.struct_heading("Список використаних джерел")
     refs = [
+        "Урбановський А. С. Spectral DDoS: програмна реалізація методу виявлення "
+        "аномалій у мережевому трафіку методами спектральної теорії графів "
+        "[Електронний ресурс] / А. С. Урбановський. – Львів, 2026. – "
+        "[Цит. 2026, 9 грудня]. – Режим доступу : "
+        "https://github.com/Vatazh0k/spectral-ddos",
         "Ahmed M. A survey of network anomaly detection techniques / M. Ahmed, "
         "A. N. Mahmood, J. Hu // Journal of Network and Computer Applications. – "
         "2016. – Vol. 60. – P. 19–31.",
@@ -226,7 +231,7 @@ def references(t):
 def appendix_a(t):
     t.appendix_heading("А", "Лістинг основних модулів програмної реалізації")
     t.p("Нижче наведено ключові фрагменти бібліотеки specad. Повний вихідний код "
-        "доступний у репозиторії проєкту разом із набором із 238 тестів.")
+        "доступний у репозиторії проєкту [1] разом із набором із 238 тестів.")
 
     t.p("**А.1 Обчислення спектральних характеристик (spectral.py)**", indent=True)
     t.code(
