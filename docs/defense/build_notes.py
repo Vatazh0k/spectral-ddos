@@ -226,11 +226,15 @@ def story():
 
 
 class Doc(BaseDocTemplate):
-    def __init__(self, path):
+    HEADER = "Що говорити на захисті"
+
+    def __init__(self, path, header=None):
+        if header:
+            self.HEADER = header
         super().__init__(path, pagesize=A4,
                          leftMargin=2.3 * cm, rightMargin=2.3 * cm,
                          topMargin=2.1 * cm, bottomMargin=2.0 * cm,
-                         title="Що говорити на захисті",
+                         title=self.HEADER,
                          author="Урбановський А. С.")
         frame = Frame(2.3 * cm, 2.0 * cm, W, A4[1] - 4.1 * cm, id="f",
                       leftPadding=0, rightPadding=0,
@@ -249,7 +253,7 @@ class Doc(BaseDocTemplate):
         canvas.setStrokeColor(LINE)
         canvas.setLineWidth(0.5)
         canvas.line(2.3 * cm, A4[1] - 1.5 * cm, A4[0] - 2.3 * cm, A4[1] - 1.5 * cm)
-        canvas.drawString(2.3 * cm, A4[1] - 1.3 * cm, "Що говорити на захисті")
+        canvas.drawString(2.3 * cm, A4[1] - 1.3 * cm, doc.HEADER)
         canvas.restoreState()
 
 
